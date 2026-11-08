@@ -1,0 +1,20 @@
+name = "cineverse-bot"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+
+# Runs: every 5 min = health + comment moderation; every 6 hours = new releases
+[triggers]
+crons = ["*/5 * * * *", "0 */6 * * *"]
+
+[observability]
+enabled = true
+
+# Plain settings. Edit these three, then commit.
+[vars]
+SUPABASE_URL = "https://hreiomdmiqqazuxlvyep.supabase.co"
+SITE_URL = "https://cineverse.hiotaku.in"
+ADMIN_CHAT_IDS = ""   # your Telegram chat id, filled in during setup
+
+# SECRETS (never put these in this file). Add in Cloudflare dashboard:
+#   SUPABASE_SERVICE_ROLE_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET,
+#   SETUP_KEY, TMDB_READ_TOKEN
