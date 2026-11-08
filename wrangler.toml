@@ -9,12 +9,11 @@ crons = ["*/5 * * * *", "0 */6 * * *"]
 [observability]
 enabled = true
 
-# Plain settings. Edit these three, then commit.
 [vars]
 SUPABASE_URL = "https://hreiomdmiqqazuxlvyep.supabase.co"
 SITE_URL = "https://cineverse.hiotaku.in"
-ADMIN_CHAT_IDS = ""   # your Telegram chat id, filled in during setup
+ADMIN_CHAT_IDS = "8473369237"
 
-# SECRETS (never put these in this file). Add in Cloudflare dashboard:
+# SECRETS (never put these in this file). They are already in the Cloudflare dashboard:
 #   SUPABASE_SERVICE_ROLE_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET,
 #   SETUP_KEY, TMDB_READ_TOKEN
