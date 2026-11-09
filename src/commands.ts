@@ -1,6 +1,7 @@
 import type { Env } from './env';
 import { Db } from './supabase';
 import { esc } from './telegram';
+import { stars, deleteFeedbackImage, type FeedbackRow } from './jobs/feedback';
 import { runHealth, formatHealth } from './jobs/health';
 import { runReleases } from './jobs/releases';
 
@@ -20,6 +21,9 @@ export const COMMANDS: [string, string][] = [
   ['unban', 'Remove a ban'],
   ['banned', 'List banned users'],
   ['strikes', 'Users with the most strikes'],
+  ['feedback', 'Feedback waiting for approval (or: /feedback approved)'],
+  ['approve', 'Show a feedback on the site by id'],
+  ['reject', 'Delete a feedback (and its picture) by id'],
   ['help', 'Show this list'],
 ];
 
@@ -162,6 +166,33 @@ export async function handleCommand(env: Env, db: Db, actor: string, cmd: string
     case 'strikes': {
       const rows = await db.select<{ user_id: string; strikes: number; last_reason: string | null }>('user_strikes', 'order=strikes.desc&limit=10');
       return rows.length ? '<b>Most strikes</b>\n' + rows.map((r) => `${r.strikes}× <code>${esc(r.user_id)}</code> ${esc(r.last_reason ?? '')}`).join('\n') : 'No strikes yet.';
+    }
+
+    case 'feedback': {
+      const approved = args.trim().toLowerCase() === 'approved';
+      const rows = await db.select<FeedbackRow>('site_feedback',
+        `status=eq.${approved ? 'approved' : 'pending'}&order=id.desc&limit=10`);
+      if (!rows.length) return approved ? 'No approved feedback yet.' : 'Nothing waiting for approval.';
+      return `<b>${approved ? 'Approved' : 'Waiting'} feedback</b>\n` + rows.map((f) =>
+        `#${f.id} ${stars(f.rating)} ${esc(f.user_name)} (${ago(f.created_at)})${f.image_url ? ' 🖼' : ''}\n${esc(f.message.slice(0, 120))}`).join('\n\n') +
+        `\n\n${approved ? '/reject ID removes one.' : '/approve ID shows it on the site. /reject ID deletes it.'}`;
+    }
+
+    case 'approve': {
+      const id = Number(args);
+      if (!Number.isInteger(id)) return 'Usage: <code>/approve 12</code>';
+      const rows = await db.update<FeedbackRow>('site_feedback', `id=eq.${id}`, { status: 'approved' });
+      await db.audit(actor, 'approve_feedback', { id });
+      return rows.length ? `✅ Feedback #${id} is now live on the Feedback page.` : `No feedback #${id}.`;
+    }
+
+    case 'reject': {
+      const id = Number(args);
+      if (!Number.isInteger(id)) return 'Usage: <code>/reject 12</code>';
+      const gone = await db.remove<FeedbackRow>('site_feedback', `id=eq.${id}`);
+      if (gone[0]) await deleteFeedbackImage(env, gone[0].image_url);
+      await db.audit(actor, 'reject_feedback', { id });
+      return gone.length ? `🗑 Feedback #${id} deleted.` : `No feedback #${id}.`;
     }
 
     default:

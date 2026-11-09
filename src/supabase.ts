@@ -50,6 +50,15 @@ export class Db {
     });
   }
 
+  async update<T = any>(table: string, query: string, patch: object): Promise<T[]> {
+    const res = await this.call(`${table}?${query}`, {
+      method: 'PATCH',
+      headers: this.headers({ Prefer: 'return=representation' }),
+      body: JSON.stringify(patch),
+    });
+    return (await res.json()) as T[];
+  }
+
   async remove<T = any>(table: string, query: string): Promise<T[]> {
     const res = await this.call(`${table}?${query}`, {
       method: 'DELETE',

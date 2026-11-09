@@ -6,6 +6,7 @@ import { COMMANDS, handleCommand } from './commands';
 import { runHealth } from './jobs/health';
 import { runReleases } from './jobs/releases';
 import { runComments } from './jobs/comments';
+import { runFeedback } from './jobs/feedback';
 
 const makeDb = (env: Env) => new Db(env.SUPABASE_URL.replace(/\/+$/, ''), env.SUPABASE_SERVICE_ROLE_KEY);
 
@@ -123,6 +124,7 @@ export default {
       ctx.waitUntil(Promise.all([
         guard('health', () => runHealth(env, db, true)),
         guard('comments', () => runComments(env, db)),
+        guard('feedback', () => runFeedback(env, db)),
       ]));
     }
   },
