@@ -44,6 +44,37 @@ async function onTelegram(req: Request, env: Env): Promise<Response> {
   return new Response('ok');
 }
 
+async function hmacHex(secret: string, body: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(body));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// GitHub push -> Telegram ping (admins only; nothing is shown to visitors)
+async function onGithub(req: Request, env: Env): Promise<Response> {
+  const body = await req.text();
+  const sig = (req.headers.get('x-hub-signature-256') ?? '').replace(/^sha256=/, '');
+  if (!env.GITHUB_WEBHOOK_SECRET || !same(sig, await hmacHex(env.GITHUB_WEBHOOK_SECRET, body))) {
+    return new Response('forbidden', { status: 403 });
+  }
+  const event = req.headers.get('x-github-event');
+  if (event === 'ping') return new Response('pong');
+  if (event !== 'push') return new Response('ignored');
+
+  const p = JSON.parse(body) as any;
+  const branch = String(p.ref ?? '').replace('refs/heads/', '');
+  const commits: any[] = p.commits ?? [];
+  if (!commits.length) return new Response('ok');
+  const lines = commits.slice(0, 5).map((c) => `• ${esc(String(c.message).split('\n')[0].slice(0, 100))}`);
+  const more = commits.length > 5 ? `\n…and ${commits.length - 5} more` : '';
+  const text =
+    `🚀 <b>Push to ${esc(p.repository?.name ?? 'repo')}</b> (${esc(branch)}) by ${esc(p.pusher?.name ?? 'someone')}\n` +
+    `${lines.join('\n')}${more}\n\n` +
+    `Deploy starts now. To tell visitors, send:\n<code>/update Title | Message</code>`;
+  await notifyAdmins(env, text);
+  return new Response('ok');
+}
+
 async function onSetup(url: URL, env: Env): Promise<Response> {
   if (!same(url.searchParams.get('key') ?? '', env.SETUP_KEY)) return new Response('forbidden', { status: 403 });
   const hook = await tg(env, 'setWebhook', {
@@ -61,6 +92,7 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
     if (req.method === 'POST' && url.pathname === '/telegram') return onTelegram(req, env);
+    if (req.method === 'POST' && url.pathname === '/github') return onGithub(req, env);
     if (req.method === 'GET' && url.pathname === '/setup') return onSetup(url, env);
     if (url.pathname === '/health') return new Response('Cineverse Bot: ok');
     return new Response('Cineverse Bot', { status: 200 });
