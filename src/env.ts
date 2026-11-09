@@ -5,6 +5,7 @@ export interface Env {
   TELEGRAM_WEBHOOK_SECRET: string; // any long random string you invent
   SETUP_KEY: string;               // any long random string; protects /setup
   TMDB_READ_TOKEN: string;         // TMDB "API Read Access Token"
+  GITHUB_WEBHOOK_SECRET: string;   // same string you type in the GitHub webhook "Secret" box
   // plain variables
   SUPABASE_URL: string;            // https://xxxx.supabase.co
   SITE_URL: string;                // https://cineverse.hiotaku.in
