@@ -1,12 +1,16 @@
 {
   "name": "cineverse-bot",
-  "version": "1.0.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
+    "test": "node --test test/moderation.test.mjs test/util.test.mjs test/ai.test.mjs test/format.test.mjs",
     "bundle": "esbuild src/index.ts --bundle --format=esm --target=es2022 --outfile=dist/worker.js"
   },
   "devDependencies": {

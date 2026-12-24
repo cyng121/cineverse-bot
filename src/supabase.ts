@@ -4,17 +4,44 @@
 export function authHeaders(key: string): Record<string, string> {
   return key.startsWith('sb_secret_') ? { apikey: key } : { apikey: key, Authorization: `Bearer ${key}` };
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 export class Db {
-  constructor(private url: string, private key: string) {}
+  private url: string;
+  private key: string;
+  constructor(url: string, key: string) {
+    this.url = url;
+    this.key = key;
+  }
 
   private headers(extra: Record<string, string> = {}) {
     return { ...authHeaders(this.key), 'Content-Type': 'application/json', ...extra };
   }
 
+  /** v2: 10s timeout on every call; idempotent GETs retry once on 5xx/network errors. */
   private async call(path: string, init: RequestInit): Promise<Response> {
-    const res = await fetch(`${this.url}/rest/v1/${path}`, init);
-    if (!res.ok) throw new Error(`Supabase ${res.status} on ${path.split('?')[0]}: ${(await res.text()).slice(0, 200)}`);
-    return res;
+    const attempts = (init.method ?? 'GET').toUpperCase() === 'GET' ? 2 : 1;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        const res = await fetch(`${this.url}/rest/v1/${path}`, {
+          ...init,
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (res.ok) return res;
+        if (res.status < 500 || attempt === attempts) {
+          throw new Error(`Supabase ${res.status} on ${path.split('?')[0]}: ${(await res.text()).slice(0, 200)}`);
+        }
+        lastErr = new Error(`Supabase ${res.status} on ${path.split('?')[0]}`);
+      } catch (e) {
+        if (e instanceof Error && e.message.startsWith('Supabase 4')) throw e;
+        lastErr = e;
+        if (attempt === attempts) throw e;
+      }
+      await sleep(300 * attempt);
+    }
+    throw lastErr;
   }
 
   async select<T = any>(table: string, query = ''): Promise<T[]> {
@@ -74,6 +101,24 @@ export class Db {
 
   async setState(key: string, value: unknown): Promise<void> {
     await this.upsert('bot_state', { key, value, updated_at: new Date().toISOString() }, 'key');
+  }
+
+  /**
+   * v2: claim a Telegram update_id exactly once, so a Telegram redelivery
+   * cannot run /announce or /ban twice. Uses bot_processed_updates
+   * (sql/002) when present and falls back to bot_state before that migration.
+   * Returns true if this delivery is the first one.
+   */
+  async claimUpdate(updateId: number): Promise<boolean> {
+    try {
+      const rows = await this.insert('bot_processed_updates', { update_id: updateId }, 'update_id');
+      return rows.length > 0;
+    } catch {
+      const key = `update:${updateId}`;
+      if (await this.getState(key).catch(() => null)) return false;
+      await this.setState(key, { at: Date.now() }).catch(() => {});
+      return true;
+    }
   }
 
   async audit(actor: string, action: string, details: object = {}): Promise<void> {

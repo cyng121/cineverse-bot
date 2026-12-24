@@ -77,3 +77,99 @@ export const REPEAT_LIMIT = 2;      // 3rd identical message in 60s
 export const REVIEW_AT = 7;         // violations in 24h that trigger admin review
 
 export const humanMins = (m: number) => (m >= 60 ? `${m / 60} hour(s)` : `${m} minutes`);
+
+// ---------------------------------------------------------------------------
+// v2: richer verdicts + time-aware spam detection
+// ---------------------------------------------------------------------------
+
+export interface JudgeConfig { banned: string[]; allowed: string[] }
+
+export type VerdictKind =
+  | 'profanity' | 'spam_link' | 'scam' | 'caps_shouting' | 'emoji_flood' | 'repeat_chars';
+
+export interface Verdict {
+  /** remove = delete now; review = hold for a human (/queue); allow = fine. */
+  action: 'remove' | 'review' | 'allow';
+  kind: VerdictKind | null;
+  reason: string;
+  score: number; // 0-100 rough confidence, for logging/sorting
+}
+
+const ALLOW: Verdict = { action: 'allow', kind: null, reason: '', score: 0 };
+
+// Phrases almost never seen in genuine movie comments.
+export const SCAM_PHRASES = [
+  'double your money', 'free crypto', 'free money', 'claim your prize', 'you have won',
+  'you won a', 'send bitcoin', 'send btc', 'investment opportunity', 'earn money fast',
+  'cash app me', 'telegram.me/', 'wa.me/', 't.me/+', 'join my channel to earn',
+  '100% profit', 'guaranteed profit', 'work from home and earn',
+];
+
+const SCAM_RE = /\b(bitcoin|btc|crypto|usdt)\b[^.\n]{0,40}\b(free|double|profit|earn|giveaway|airdrop)\b/i;
+
+/**
+ * Judge one comment (v2). Hard violations (profanity, bad links, scam
+ * phrases) are removed; soft signals (shouting, emoji floods, character
+ * floods) go to the human review queue instead of being auto-deleted,
+ * so enthusiastic regulars are not punished for harmless excitement.
+ */
+export function judgeV2(text: string, cfg: JudgeConfig): Verdict {
+  const t = text ?? '';
+  if (hasProfanity(t, cfg.banned)) return { action: 'remove', kind: 'profanity', reason: 'inappropriate language', score: 90 };
+  if (hasBadLink(t, cfg.allowed)) return { action: 'remove', kind: 'spam_link', reason: 'a link that is not allowed', score: 85 };
+  const low = t.toLowerCase();
+  if (SCAM_PHRASES.some((p) => low.includes(p)) || SCAM_RE.test(t)) {
+    return { action: 'remove', kind: 'scam', reason: 'scam/phishing message', score: 80 };
+  }
+
+  const letters = t.replace(/[^A-Za-z]/g, '');
+  if (letters.length >= 20) {
+    const upper = letters.replace(/[^A-Z]/g, '').length;
+    if (upper / letters.length > 0.75) {
+      return { action: 'review', kind: 'caps_shouting', reason: 'all-caps shouting', score: 40 };
+    }
+  }
+  const emoji = [...t.matchAll(/\p{Extended_Pictographic}/gu)].length;
+  if (emoji > 12) return { action: 'review', kind: 'emoji_flood', reason: 'emoji flood', score: 40 };
+  if (/(.)\1{11,}/is.test(t)) return { action: 'review', kind: 'repeat_chars', reason: 'repeated characters', score: 45 };
+  return ALLOW;
+}
+
+export interface TimedComment { id: number; user_id: string; content?: string | null; created_at: string }
+
+/**
+ * Time-aware flood/repeat detection for one scan batch.
+ * Unlike v1's "6th comment in the batch" rule, this uses the actual
+ * timestamps with sliding windows, so a normal burst spread over the
+ * 5-minute cron window is no longer flagged.
+ * Returns a map of comment id -> reason for comments to remove.
+ */
+export function findSpamWindow(rows: TimedComment[]): Map<number, string> {
+  const out = new Map<number, string>();
+  const byUser = new Map<string, TimedComment[]>();
+  for (const r of rows) {
+    const list = byUser.get(r.user_id) ?? [];
+    list.push(r);
+    byUser.set(r.user_id, list);
+  }
+  for (const posts of byUser.values()) {
+    const sorted = [...posts].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+    // Flood: more than FLOOD_LIMIT inside FLOOD_WINDOW_MS.
+    let lo = 0;
+    for (let hi = 0; hi < sorted.length; hi++) {
+      while (Date.parse(sorted[hi].created_at) - Date.parse(sorted[lo].created_at) > FLOOD_WINDOW_MS) lo++;
+      if (hi - lo >= FLOOD_LIMIT && !out.has(sorted[hi].id)) out.set(sorted[hi].id, 'comment flooding');
+    }
+    // Repeat: REPEAT_LIMIT+1 identical (normalised) messages in REPEAT_WINDOW_MS.
+    const seen = new Map<string, number[]>();
+    for (const p of sorted) {
+      const k = norm(p.content ?? '');
+      if (!k) continue;
+      const ts = [...(seen.get(k) ?? []), Date.parse(p.created_at)];
+      while (ts.length && Date.parse(p.created_at) - ts[0] > REPEAT_WINDOW_MS) ts.shift();
+      seen.set(k, ts);
+      if (ts.length > REPEAT_LIMIT && !out.has(p.id)) out.set(p.id, 'repeated comment');
+    }
+  }
+  return out;
+}
