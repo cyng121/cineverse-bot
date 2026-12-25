@@ -11,6 +11,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 const HOST = process.env.BOT_HOST || '127.0.0.1';
@@ -46,6 +47,12 @@ const log = (...args) => console.log(ts(), ...args);
 const warn = (...args) => console.warn(ts(), ...args);
 const fail = (...args) => console.error(ts(), ...args);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function safeEqualString(a, b) {
+  const aa = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (aa.length !== bb.length || aa.length === 0) return false;
+  return crypto.timingSafeEqual(aa, bb);
+}
 
 // Fallback while TMDB_READ_TOKEN is not configured: send the bot's direct TMDB
 // API calls through the existing public Cloudflare proxy. Once TMDB_READ_TOKEN
@@ -93,6 +100,76 @@ const server = http.createServer(async (req, res) => {
     const forwardedProto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || `${HOST}:${PORT}`);
     const url = new URL(`${forwardedProto}://${host}${req.url || '/'}`);
+    if (req.method === 'POST' && url.pathname === '/internal/notify') {
+      const expected = env.BOT_INTERNAL_SECRET || '';
+      const provided = String(req.headers['x-internal-secret'] || '');
+      if (!expected || !safeEqualString(provided, expected)) {
+        res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+        return;
+      }
+      let payload;
+      try {
+        payload = JSON.parse((body || Buffer.alloc(0)).toString('utf8'));
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'invalid_json' }));
+        return;
+      }
+      const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+      if (!text || text.length > 4000) {
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'invalid_text' }));
+        return;
+      }
+      const chatIds = String(env.ADMIN_CHAT_IDS || '')
+        .split(/[,\s;]+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (!chatIds.length || !env.TELEGRAM_BOT_TOKEN) {
+        res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: false, error: 'bot_not_configured' }));
+        return;
+      }
+      const buttons = [];
+      if (Array.isArray(payload?.buttons)) {
+        for (const item of payload.buttons.slice(0, 6)) {
+          const label = typeof item?.text === 'string' ? item.text.trim().slice(0, 60) : '';
+          const rawUrl = typeof item?.url === 'string' ? item.url.trim() : '';
+          if (!label || !rawUrl || rawUrl.length > 2000) continue;
+          try {
+            const parsed = new URL(rawUrl);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+          } catch {
+            continue;
+          }
+          buttons.push({ text: label, url: rawUrl });
+        }
+      }
+      const replyMarkup = buttons.length
+        ? { inline_keyboard: buttons.map((button) => [{ text: button.text, url: button.url }]) }
+        : undefined;
+      let sent = 0;
+      let lastError = '';
+      for (const chatId of chatIds) {
+        try {
+          await telegram('sendMessage', {
+            chat_id: chatId,
+            text,
+            parse_mode: 'HTML',
+            link_preview_options: { is_disabled: true },
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          }, 15_000);
+          sent += 1;
+        } catch (error) {
+          lastError = error?.message || String(error);
+          fail('[notify] send failed:', lastError);
+        }
+      }
+      res.writeHead(sent > 0 ? 200 : 502, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify(sent > 0 ? { ok: true, sent } : { ok: false, error: lastError || 'send_failed' }));
+      return;
+    }
 
     const headers = new Headers();
     for (const [key, value] of Object.entries(req.headers)) {

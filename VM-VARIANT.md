@@ -29,3 +29,22 @@ upstream v2.2 (`874965a`) with the VM-specific changes below. No secrets are sto
 ## Scripts in `vm/`
 Copies of the helper scripts used on the VM (`chmod 600` for env files, root-only).
 `vm/cineverse-bot-update.sh` is kept as-is for VM history.
+
+## AnixTV fallback media + Telegram profile notifications
+
+Added on the VM to keep Supabase as the primary profile media store while providing an AnixTV fallback:
+
+- **Media service** (`vm/media-service/`): standalone Node 22 service on `127.0.0.1:27034`, fronted by the gateway under `https://anixtv.buzz`.
+  - `POST /api/media/upload?type=avatar|banner` (Supabase Bearer JWT, user id derived from verified token)
+  - `DELETE /api/media?type=avatar|banner`
+  - `GET/HEAD /media/<userId>/<slot>.<ext>` (Range/206, `Accept-Ranges`, `nosniff`, public 1-day cache)
+  - `GET /health`
+  - `POST /api/webhooks/anixtv-events` (`X-Webhook-Secret`, Supabase profiles webhook -> bot)
+  - Limits: 10 MB images/GIF/WebP/AVIF, 25 MB videos, 1 GiB total media quota, 5 GiB free-disk guard, HTTP 507 when full.
+  - Allowed: JPG/PNG/WebP/GIF/AVIF/MP4/WebM/MOV/OGG (magic-byte checked, extension must match). SVG/HTML/scripts/unknown rejected.
+  - Per-user rate limits; files under `/data/anixtv-media/<userId>/`, one active file per slot.
+- **Gateway** (`vm/cineverse-gateway-server.mjs`): routes `/health`, `/media/*`, `/api/media*` and `/api/webhooks/anixtv-events` to the media service; existing routes unchanged.
+- **Bot adapter** (`vm/adapter.mjs`): loopback-only `POST /internal/notify` protected by `BOT_INTERNAL_SECRET`; sends Telegram messages to `ADMIN_CHAT_IDS` using the existing bot, with clickable media links/buttons.
+- **Profile webhook**: Supabase Database Webhook on `public.profiles` (INSERT + UPDATE) -> `https://anixtv.buzz/api/webhooks/anixtv-events`. Notifies on avatar/banner changes and on name/username changes (email hidden unless `INCLUDE_EMAIL=true`), with 10-minute duplicate suppression.
+- **Frontend** (`cyng121/cineverse` main): profile media upload falls back to the VM only when Supabase Storage fails; fallback files are deleted when resetting or switching back to Supabase.
+- **Config**: copy `vm/cineverse-media.env.example` to `/root/cineverse-media.env` (`chmod 600`) and add `BOT_INTERNAL_SECRET` to `/root/cineverse-bot.env` (`chmod 600`). No secrets are committed.
