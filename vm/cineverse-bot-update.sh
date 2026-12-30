@@ -25,10 +25,13 @@ cd "$SRC"
 git fetch --depth 1 origin "$BRANCH"
 git checkout -B "$BRANCH" FETCH_HEAD
 git reset --hard FETCH_HEAD
+git clean -fd
 
 if [ -f "$PATCH" ]; then
   git apply "$PATCH"
 fi
+
+cd "$SRC/cineverse-bot"
 if [ -f "$POSTER_PATCH" ]; then
   git apply "$POSTER_PATCH"
 fi
@@ -36,7 +39,6 @@ if [ -f "$CHANNEL_PATCH" ]; then
   git apply "$CHANNEL_PATCH"
 fi
 
-cd "$SRC/cineverse-bot"
 npm ci --no-audit --no-fund
 npm test
 npm run typecheck
