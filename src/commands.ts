@@ -14,11 +14,13 @@ import {
 import { formatTitleDetail, formatCredits, formatProviders, formatSeason, formatEpisode, formatPerson, listLine, ratingText } from './format.ts';
 import { humanMins } from './moderation.ts';
 import { beginChannelSetup, connectChannel, disconnectChannel, drainChannelOutbox, getChannel } from './channel.ts';
+import { startLiveStatus, stopLiveStatus } from './jobs/liveStatus.ts';
 
 export const COMMANDS: [string, string][] = [
   ['connectchannel', 'Connect a channel: /connectchannel then forward a post'],
   ['channel', 'Show the connected public broadcast channel'],
   ['disconnectchannel', 'Stop posting to the public channel'],
+  ['live', 'Live site visitors panel (5s refresh): /live on | off'],
   ['status', 'Site health and quick numbers'],
   ['stats', 'Users, comments, notifications'],
   ['health', 'Check website, Supabase and TMDB now'],
@@ -153,6 +155,28 @@ export async function handleCommand(env: Env, db: Db, actor: string, cmd: string
     case 'start':
     case 'help':
       return helpText();
+
+    case 'live': {
+      const chatId = actor.replace(/^telegram:/, '');
+      const action = args.trim().toLowerCase();
+      if (action === 'off' || action === 'stop') {
+        const outcome = await stopLiveStatus(env, db);
+        return outcome === 'stopped'
+          ? '⏹ Live site status stopped. Use /live to start it again.'
+          : 'Live site status is not active. Use /live to start it.';
+      }
+      if (action && action !== 'on' && action !== 'start') {
+        return 'Usage: <code>/live</code> (or <code>/live on</code>) and <code>/live off</code>.';
+      }
+      if (!env.PRESENCE_STATS_URL || !env.PRESENCE_STATS_SECRET) {
+        return '⚠️ Live visitor tracking is not configured yet.';
+      }
+      const started = await startLiveStatus(env, db, chatId);
+      if (!started) return '⚠️ Could not start the live status message. Please try again.';
+      return started.reused
+        ? '🔄 Live site status is already running above — refreshed now. Use /live off to stop.'
+        : '🟢 Live site status started above. It refreshes every 5 seconds. Use /live off to stop.';
+    }
 
     case 'ping':
       return `🏓 pong — ${new Date().toISOString().slice(11, 19)} UTC`;

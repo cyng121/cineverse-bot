@@ -52,6 +52,11 @@ if [ -x /root/cineverse-media-start.sh ]; then
 fi
 
 # 3) Public gateway on the Altare-allocated port
+PRESENCE_STATS_SECRET=""
+if [ -f /root/cineverse-bot.env ]; then
+  PRESENCE_STATS_SECRET="$(sed -n 's/^PRESENCE_STATS_SECRET=//p' /root/cineverse-bot.env | tail -n 1)"
+fi
+export PRESENCE_STATS_SECRET
 nohup env GATEWAY_PORT="$PORT" STATIC_PORT="$STATIC_PORT" TMDB_PROXY_PORT="$TMDB_PORT" node /root/cineverse-gateway/server.mjs </dev/null > /tmp/cineverse-gateway.log 2>&1 &
 GW_PID=$!
 echo "$GW_PID" > /tmp/cineverse-gateway.pid

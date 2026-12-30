@@ -323,9 +323,9 @@ async function startPolling() {
 // ---------- Scheduled jobs (same crons as wrangler.toml) ----------
 
 const cronBusy = new Set();
-async function runCron(cron) {
+async function runCron(cron, { quiet = false } = {}) {
   if (cronBusy.has(cron)) {
-    warn(`[cron] ${cron} skipped: previous run still active`);
+    if (!quiet) warn(`[cron] ${cron} skipped: previous run still active`);
     return;
   }
   cronBusy.add(cron);
@@ -338,7 +338,7 @@ async function runCron(cron) {
     for (const item of settled) {
       if (item.status === 'rejected') fail(`[cron ${cron}] job failed:`, item.reason?.stack || item.reason);
     }
-    log(`[cron] ${cron} finished in ${Date.now() - started}ms`);
+    if (!quiet) log(`[cron] ${cron} finished in ${Date.now() - started}ms`);
   } catch (error) {
     fail(`[cron ${cron}] failed:`, error?.stack || error);
   } finally {
@@ -366,6 +366,8 @@ function startSchedules() {
     setTimeout(() => runCron('*/5 * * * *'), 60_000),
     setInterval(() => runCron('*/5 * * * *'), 5 * 60_000),
     setInterval(() => runCron('0 */6 * * *'), 6 * 60 * 60_000),
+    // Private owner /live panel: refresh the edited Telegram message every 5 seconds.
+    setInterval(() => runCron('live-status', { quiet: true }), 5_000),
   ];
   // Daily digest + cleanup at 04:15 UTC (matches wrangler.toml crons).
   timers.push(setTimeout(() => {
@@ -374,7 +376,7 @@ function startSchedules() {
     daily.unref();
   }, msUntilNextDailyUtc(4, 15)));
   for (const timer of timers) timer.unref();
-  log('[cron] scheduled: */5 * * * * (health, comments, feedback, scheduled posts), 0 */6 * * * (releases), 15 4 * * * (digest + cleanup)');
+  log('[cron] scheduled: */5 * * * * (health, comments, feedback, scheduled posts), 0 */6 * * * (releases), live-status every 5s (private /live panel), 15 4 * * * (digest + cleanup)');
 }
 
 if (MODE === 'off') {

@@ -11,6 +11,7 @@ import { runFeedback } from './jobs/feedback.ts';
 import { runDigest, runCleanup, runDueScheduled, digestEnabled } from './jobs/digest.ts';
 import { channelDailyStatus, drainChannelOutbox, getChannel, handleChannelForward, runChannelFeed } from './channel.ts';
 import { configureCommandMenus } from './botMenus.ts';
+import { runLiveStatus } from './jobs/liveStatus.ts';
 
 const makeDb = (env: Env) => new Db(env.SUPABASE_URL.replace(/\/+$/, ''), env.SUPABASE_SERVICE_ROLE_KEY);
 
@@ -195,6 +196,10 @@ export default {
         }
       }
     };
+    if (event.cron === 'live-status') {
+      ctx.waitUntil(guard('live-status', () => runLiveStatus(env, db)));
+      return;
+    }
     if (event.cron === '0 */6 * * *') {
       ctx.waitUntil(guard('releases', async () => {
         await runReleases(env, db, true);

@@ -9,6 +9,7 @@ REPO_URL="https://github.com/cyng121/anihosts-manga-selfhsoting.git"
 PATCH="/root/cineverse-bot-local.patch"
 POSTER_PATCH="/root/cineverse-bot-poster-alerts.patch"
 CHANNEL_PATCH="/root/cineverse-bot-channel.patch"
+LIVE_PATCH="/root/cineverse-bot-live-presence.patch"
 DEPLOY="/root/cineverse-bot"
 ENV_FILE="/root/cineverse-bot.env"
 
@@ -31,13 +32,15 @@ if [ -f "$PATCH" ]; then
   git apply "$PATCH"
 fi
 
+# Package patches use paths relative to the cineverse-bot package directory;
+# apply them from the repository root with that directory as the prefix.
+for p in "$POSTER_PATCH" "$CHANNEL_PATCH" "$LIVE_PATCH"; do
+  if [ -f "$p" ]; then
+    git apply --directory=cineverse-bot "$p"
+  fi
+done
+
 cd "$SRC/cineverse-bot"
-if [ -f "$POSTER_PATCH" ]; then
-  git apply "$POSTER_PATCH"
-fi
-if [ -f "$CHANNEL_PATCH" ]; then
-  git apply "$CHANNEL_PATCH"
-fi
 
 npm ci --no-audit --no-fund
 npm test

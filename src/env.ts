@@ -17,6 +17,8 @@ export interface Env {
   MIN_ANIME_POPULARITY?: string;   // dedicated Japanese animation discovery, default 0
   MAX_ANIME_RELEASES_PER_RUN?: string; // per movie/TV list, default 3
   CHANNEL_JOIN_URL?: string;       // optional channel invite link used in public join replies
+  PRESENCE_STATS_URL?: string;     // internal gateway endpoint for aggregate live visitor count
+  PRESENCE_STATS_SECRET?: string;  // shared header secret for the presence stats endpoint
   // --- v2 additions (all optional, defaults shown) ---
   MIN_RATING?: string;             // TMDB vote_average >= this for releases, default 0
   AUTO_MUTE_AT_STRIKES?: string;   // auto-mute at this many strikes, default 5 (0 = off)

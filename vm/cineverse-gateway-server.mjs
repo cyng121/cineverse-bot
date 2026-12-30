@@ -9,13 +9,100 @@
  * /api/media, /api/media/*      -> local fallback media service (upload/delete)
  * /api/webhooks/anixtv-events   -> local fallback media service (Supabase profiles webhook)
  * /health                       -> local fallback media service health
+ * POST /api/presence/ping       -> anonymous active-tab heartbeat (in-memory)
+ * GET  /internal/presence       -> aggregate live count (bot secret required)
  * everything else               -> local `serve -s dist` static server (SPA fallback)
  */
+import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
 
 const HOST = process.env.GATEWAY_HOST || '0.0.0.0';
 const PORT = Number(process.env.GATEWAY_PORT || 27030);
+
+// Anonymous live-visitor presence. A browser sends a random local ID while its
+// tab is visible; only an aggregate count is exposed to the bot's private chat.
+const PRESENCE_TTL_MS = 30_000;
+const PRESENCE_MAX_IDS = 100_000;
+const presence = new Map();
+
+function prunePresence(now = Date.now()) {
+  for (const [id, seenAt] of presence) {
+    if (now - seenAt > PRESENCE_TTL_MS) presence.delete(id);
+  }
+}
+
+const presenceCleanup = setInterval(() => prunePresence(), PRESENCE_TTL_MS);
+presenceCleanup.unref();
+
+function readSmallJson(req, limit = 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('too_large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
+      } catch {
+        reject(new Error('invalid_json'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function handlePresencePing(req, res) {
+  try {
+    const payload = await readSmallJson(req);
+    const id = typeof payload?.id === 'string' ? payload.id : '';
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(id)) {
+      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ ok: false, error: 'invalid_id' }));
+      return;
+    }
+    const now = Date.now();
+    if (presence.size > PRESENCE_MAX_IDS) prunePresence(now);
+    if (presence.size < PRESENCE_MAX_IDS || presence.has(id)) presence.set(id, now);
+    res.writeHead(204, { 'cache-control': 'no-store' });
+    res.end();
+  } catch {
+    if (!res.headersSent) {
+      res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    }
+    res.end(JSON.stringify({ ok: false, error: 'invalid_request' }));
+  }
+}
+
+function handlePresenceStats(req, res) {
+  const expected = process.env.PRESENCE_STATS_SECRET || '';
+  const provided = String(req.headers['x-presence-secret'] || '');
+  const expectedBuf = Buffer.from(expected);
+  const providedBuf = Buffer.from(provided);
+  const allowed = expectedBuf.length > 0 && expectedBuf.length === providedBuf.length
+    && crypto.timingSafeEqual(expectedBuf, providedBuf);
+  if (!allowed) {
+    res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ ok: false }));
+    return;
+  }
+  const now = Date.now();
+  prunePresence(now);
+  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify({
+    ok: true,
+    live: presence.size,
+    windowSeconds: PRESENCE_TTL_MS / 1000,
+    checkedAt: new Date(now).toISOString(),
+  }));
+}
 
 const STATIC_HOST = process.env.STATIC_HOST || '127.0.0.1';
 const STATIC_PORT = Number(process.env.STATIC_PORT || 27033);
@@ -152,6 +239,25 @@ function forward(req, res, target) {
 }
 
 const server = http.createServer((req, res) => {
+  const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+  if (pathname === '/api/presence/ping') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { allow: 'POST', 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    void handlePresencePing(req, res);
+    return;
+  }
+  if (pathname === '/internal/presence') {
+    if (req.method !== 'GET') {
+      res.writeHead(405, { allow: 'GET', 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    handlePresenceStats(req, res);
+    return;
+  }
   const target = routeFor(req.url);
   forward(req, res, target);
 });
