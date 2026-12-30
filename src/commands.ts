@@ -27,7 +27,7 @@ export const COMMANDS: [string, string][] = [
   ['unschedule', 'Cancel a scheduled announcement by id'],
   ['notifications', 'Latest notifications with ids'],
   ['delnotif', 'Delete a notification by id'],
-  ['releases', 'Check for new releases now'],
+  ['releases', 'Check new releases now and send poster alerts'],
   ['trending', 'TMDB trending this week: /trending movie|tv|all'],
   ['search', 'Search TMDB: /search movie name'],
   ['find', 'Search EVERYTHING (users, movies, comments, bell, feedback)'],
@@ -242,8 +242,10 @@ export async function handleCommand(env: Env, db: Db, actor: string, cmd: string
     }
 
     case 'releases': {
-      const added = await runReleases(env, db, false);
-      return added.length ? `✅ Added ${added.length}:\n` + added.map((t) => `• ${esc(t)}`).join('\n') : 'Nothing new to add right now.';
+      const added = await runReleases(env, db, true);
+      return added.length
+        ? `✅ Added ${added.length} new title notification(s). Poster alerts are sent separately.`
+        : 'No new titles to announce. Any pending poster alerts were retried.';
     }
 
     case 'trending': {

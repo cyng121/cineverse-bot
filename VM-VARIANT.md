@@ -48,3 +48,24 @@ Added on the VM to keep Supabase as the primary profile media store while provid
 - **Profile webhook**: Supabase Database Webhook on `public.profiles` (INSERT + UPDATE) -> `https://anixtv.buzz/api/webhooks/anixtv-events`. Notifies on avatar/banner changes and on name/username changes (email hidden unless `INCLUDE_EMAIL=true`), with 10-minute duplicate suppression.
 - **Frontend** (`cyng121/cineverse` main): profile media upload falls back to the VM only when Supabase Storage fails; fallback files are deleted when resetting or switching back to Supabase.
 - **Config**: copy `vm/cineverse-media.env.example` to `/root/cineverse-media.env` (`chmod 600`) and add `BOT_INTERNAL_SECRET` to `/root/cineverse-bot.env` (`chmod 600`). No secrets are committed.
+
+## Private poster release alerts
+
+- The six-hour release check and admin `/releases` send individual Telegram photo
+  messages with a poster, escaped title, rating, date, short synopsis and an
+  **Open on AnixTV** URL button. If Telegram cannot load a poster, its caption
+  and button are sent with a labelled **View poster** link.
+- Dedicated TMDB discovery queries cover Japanese animation movies and series,
+  including upcoming titles. `MIN_ANIME_POPULARITY` defaults to `0` and
+  `MAX_ANIME_RELEASES_PER_RUN` defaults to `3` per movie/TV list.
+- These are TMDB release/discovery alerts, not guarantees of streaming availability
+  or new-episode alerts. Date windows and popularity/rating limits still apply.
+- Only `ADMIN_CHAT_IDS` receive alerts. Existing `site_notifications.dedupe_key`
+  prevents repeated events; overlapping discovery lists produce one card per
+  title per run. Failed recipients are retained in `bot_state` under
+  `release_photo_outbox_v1` for retry, for up to 14 days.
+- No additional SQL is required. `AI_PROVIDER=off` and `AI_PUBLIC=false` remain
+  the VM runtime settings.
+- The legacy VM updater applies `/root/cineverse-bot-poster-alerts.patch` after
+  its existing VM patch. That deployment patch contains the source/test changes
+  from the poster-alert commit, so the next upstream rebuild retains them.

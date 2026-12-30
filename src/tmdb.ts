@@ -13,6 +13,8 @@ export interface TmdbItem {
   release_date?: string;
   first_air_date?: string;
   media_type?: string;
+  genre_ids?: number[];
+  original_language?: string;
 }
 
 const titleOf = (m: TmdbItem) => m.title || m.name || 'Untitled';

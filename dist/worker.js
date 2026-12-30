@@ -241,7 +241,7 @@ async function sendPhotoOrText(env, chatId, photoUrl, html, keyboard) {
   }
   const plain = photoUrl ? `${html}
 
-\u{1F5BC} ${esc(photoUrl)}` : html;
+\u{1F5BC} <a href="${esc(photoUrl).replace(/"/g, "&quot;")}">View poster</a>` : html;
   const r = await tg(env, "sendMessage", {
     chat_id: chatId,
     text: plain.slice(0, 3900),
@@ -435,6 +435,52 @@ async function resolveTitleId(env, type, text) {
   return items[0]?.id ?? null;
 }
 
+// src/jobs/releaseCards.ts
+var isAnime = (item) => item.original_language === "ja" && (item.genre_ids ?? []).includes(16);
+function boundedHtml(value, budget) {
+  let result = "";
+  for (const character of (value ?? "").replace(/\s+/g, " ").trim()) {
+    const encoded = esc(character);
+    if (result.length + encoded.length > budget - 1) return result + "\u2026";
+    result += encoded;
+  }
+  return result;
+}
+function buildReleaseCard(env, item, type, event) {
+  const anime = isAnime(item);
+  const category = anime ? type === "movie" ? "Anime movie" : "Anime series" : type === "movie" ? "Movie" : "TV series";
+  const icon = event === "soon" ? "\u{1F5D3}\uFE0F" : event === "trending" ? "\u{1F525}" : anime ? "\u{1F338}" : type === "movie" ? "\u{1F3AC}" : "\u{1F4FA}";
+  const heading = event === "soon" ? "COMING SOON" : event === "trending" ? "TRENDING" : anime ? "NEW ANIME" : type === "movie" ? "NEW MOVIE" : "NEW TV SERIES";
+  const rawDate = type === "movie" ? item.release_date : item.first_air_date;
+  const date = rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : "";
+  const year = date ? ` (${date.slice(0, 4)})` : "";
+  const rating = typeof item.vote_average === "number" && item.vote_average > 0 ? `${item.vote_average.toFixed(1)}/10` : "Not rated yet";
+  const dateLabel = event === "soon" ? "Expected" : type === "movie" ? "Release date" : "First aired";
+  const lines = [
+    `${icon} <b>${heading}</b>`,
+    "",
+    `<b>${boundedHtml(itemTitle(item), 200)}${year}</b>`,
+    `\u{1F39E}\uFE0F ${category}`,
+    `\u2B50 TMDB: ${rating}`,
+    `\u{1F4C5} ${dateLabel}: ${date || "To be announced"}`,
+    "",
+    boundedHtml(item.overview || "More details are available on AnixTV.", 420),
+    "",
+    "<i>Release information from TMDB.</i>"
+  ];
+  const site = new URL(env.SITE_URL);
+  if (site.protocol !== "https:" && site.protocol !== "http:") throw new Error("Invalid SITE_URL");
+  const link = new URL(`/${type === "movie" ? "movies" : "tv"}/${item.id}`, site).href;
+  return {
+    key: `${event}:${type}:${item.id}`,
+    photo: posterUrl(item.poster_path, "w500") || null,
+    html: lines.join("\n"),
+    keyboard: {
+      inline_keyboard: [[{ text: "\u{1F517} Open on AnixTV", url: link }]]
+    }
+  };
+}
+
 // src/jobs/releases.ts
 var day = (offset) => new Date(Date.now() + offset * 864e5).toISOString().slice(0, 10);
 var inDays = (n) => new Date(Date.now() + n * 864e5).toISOString();
@@ -443,95 +489,113 @@ var short = (s, n) => {
   return t.length > n ? t.slice(0, n - 1) + "\u2026" : t;
 };
 var ratingNote = (m) => m.vote_average ? ` \u2605${m.vote_average.toFixed(1)}` : "";
-async function runReleases(env, db, notify) {
-  const minPop = num(env.MIN_POPULARITY, 30);
-  const minRating = num(env.MIN_RATING, 0);
-  const max = num(env.MAX_RELEASES_PER_RUN, 5);
-  const rows = [];
-  const [newMovies, newShows, soonMovies, soonShows, hot] = await Promise.all([
-    tmdbList(env, "/discover/movie", { sort_by: "popularity.desc", "primary_release_date.gte": day(-3), "primary_release_date.lte": day(0) }),
-    tmdbList(env, "/discover/tv", { sort_by: "popularity.desc", "first_air_date.gte": day(-3), "first_air_date.lte": day(0) }),
-    tmdbList(env, "/discover/movie", { sort_by: "popularity.desc", "primary_release_date.gte": day(1), "primary_release_date.lte": day(10) }),
-    tmdbList(env, "/discover/tv", { sort_by: "popularity.desc", "first_air_date.gte": day(1), "first_air_date.lte": day(10) }),
-    trending(env, "all").catch(() => [])
-  ]);
-  const pick = (xs, n) => xs.filter((x) => (x.popularity ?? 0) >= minPop && (x.vote_average ?? 0) >= minRating && x.poster_path).slice(0, n);
-  for (const m of pick(newMovies, max)) {
-    rows.push({
-      kind: "release",
-      title: `New movie: ${itemTitle(m)}${ratingNote(m)}`,
-      body: short(m.overview, 160) || "Now available on Cineverse.",
-      image_url: m.poster_path,
-      link: `/movies/${m.id}`,
-      media_id: m.id,
-      media_type: "movie",
-      dedupe_key: `release:movie:${m.id}`,
-      expires_at: inDays(30)
-    });
-  }
-  for (const t of pick(newShows, Math.max(1, Math.floor(max / 2)))) {
-    rows.push({
-      kind: "release",
-      title: `New show: ${itemTitle(t)}${ratingNote(t)}`,
-      body: short(t.overview, 160) || "New series just started.",
-      image_url: t.poster_path,
-      link: `/tv/${t.id}`,
-      media_id: t.id,
-      media_type: "tv",
-      dedupe_key: `release:tv:${t.id}`,
-      expires_at: inDays(30)
-    });
-  }
-  for (const m of pick(hot, 2)) {
-    const isTv = m.media_type === "tv";
-    rows.push({
-      kind: "release",
-      title: `Trending: ${itemTitle(m)}${ratingNote(m)}`,
-      body: short(m.overview, 160) || "Trending this week.",
-      image_url: m.poster_path,
-      link: isTv ? `/tv/${m.id}` : `/movies/${m.id}`,
-      media_id: m.id,
-      media_type: isTv ? "tv" : "movie",
-      dedupe_key: `trending:${isTv ? "tv" : "movie"}:${m.id}`,
-      expires_at: inDays(14)
-    });
-  }
-  for (const m of pick(soonMovies, 3)) {
-    rows.push({
-      kind: "release",
-      title: `Coming soon: ${itemTitle(m)}`,
-      body: `Releases ${m.release_date}. ${short(m.overview, 130)}`.trim(),
-      image_url: m.poster_path,
-      link: `/movies/${m.id}`,
-      media_id: m.id,
-      media_type: "movie",
-      dedupe_key: `soon:movie:${m.id}`,
-      expires_at: inDays(14)
-    });
-  }
-  for (const t of pick(soonShows, 2)) {
-    rows.push({
-      kind: "release",
-      title: `Coming soon: ${itemTitle(t)}`,
-      body: `Starts ${t.first_air_date}. ${short(t.overview, 130)}`.trim(),
-      image_url: t.poster_path,
-      link: `/tv/${t.id}`,
-      media_id: t.id,
-      media_type: "tv",
-      dedupe_key: `soon:tv:${t.id}`,
-      expires_at: inDays(14)
-    });
-  }
-  if (!rows.length) return [];
-  const added = await db.insert("site_notifications", rows, "dedupe_key");
-  if (added.length) {
-    await db.audit("bot", "releases_added", { count: added.length });
-    if (notify) {
-      await notifyAdmins(env, `\u{1F4E3} <b>${added.length} new notification(s) added to the site</b>
-` + added.map((a) => `\u2022 ${esc(a.title)}`).join("\n"));
+var QUEUE_KEY = "release_photo_outbox_v1";
+var activeRun = null;
+function runReleases(env, db, notify) {
+  if (activeRun) return activeRun;
+  const run = collectReleases(env, db, notify);
+  activeRun = run;
+  const clear = () => {
+    if (activeRun === run) activeRun = null;
+  };
+  void run.then(clear, clear);
+  return run;
+}
+async function deliverCards(env, db, pending, added) {
+  const admins = [...new Set(list(env.ADMIN_CHAT_IDS))];
+  let queue = pending.filter((card) => card.expiresAt > Date.now()).map((card) => ({
+    ...card,
+    remainingAdmins: card.remainingAdmins.filter((id) => admins.includes(id))
+  }));
+  for (const card of added) {
+    if (!queue.some((entry) => entry.key === card.key)) {
+      queue.push({ ...card, remainingAdmins: [...admins], expiresAt: Date.now() + 14 * 864e5 });
     }
   }
-  return added.map((a) => a.title);
+  queue = queue.filter((card) => card.remainingAdmins.length > 0);
+  await db.setState(QUEUE_KEY, queue);
+  for (const card of [...queue]) {
+    for (const chatId of [...card.remainingAdmins]) {
+      const delivered = await sendPhotoOrText(env, chatId, card.photo, card.html, card.keyboard);
+      if (!delivered) {
+        console.warn(`[releases] Delivery pending for ${card.key}`);
+        continue;
+      }
+      card.remainingAdmins = card.remainingAdmins.filter((id) => id !== chatId);
+      queue = queue.filter((entry) => entry.remainingAdmins.length > 0);
+      await db.setState(QUEUE_KEY, queue);
+    }
+  }
+}
+async function collectReleases(env, db, notify) {
+  const minPop = num(env.MIN_POPULARITY, 30);
+  const minAnimePop = num(env.MIN_ANIME_POPULARITY, 0);
+  const minRating = num(env.MIN_RATING, 0);
+  const max = Math.min(20, Math.max(1, Math.floor(num(env.MAX_RELEASES_PER_RUN, 5))));
+  const animeMax = Math.min(10, Math.max(1, Math.floor(num(env.MAX_ANIME_RELEASES_PER_RUN, 3))));
+  const pending = notify ? await db.getState(QUEUE_KEY) ?? [] : [];
+  const rows = [];
+  const cards = /* @__PURE__ */ new Map();
+  const seenMedia = /* @__PURE__ */ new Set();
+  const recentMovie = { sort_by: "popularity.desc", "primary_release_date.gte": day(-3), "primary_release_date.lte": day(0) };
+  const recentTv = { sort_by: "popularity.desc", "first_air_date.gte": day(-3), "first_air_date.lte": day(0) };
+  const futureMovie = { sort_by: "popularity.desc", "primary_release_date.gte": day(1), "primary_release_date.lte": day(10) };
+  const futureTv = { sort_by: "popularity.desc", "first_air_date.gte": day(1), "first_air_date.lte": day(10) };
+  const anime = { with_genres: "16", with_original_language: "ja" };
+  const [newMovies, newShows, soonMovies, soonShows, hot, newAnimeMovies, newAnimeShows, soonAnimeMovies, soonAnimeShows] = await Promise.all([
+    tmdbList(env, "/discover/movie", recentMovie),
+    tmdbList(env, "/discover/tv", recentTv),
+    tmdbList(env, "/discover/movie", futureMovie),
+    tmdbList(env, "/discover/tv", futureTv),
+    trending(env, "all").catch(() => []),
+    tmdbList(env, "/discover/movie", { ...recentMovie, ...anime }),
+    tmdbList(env, "/discover/tv", { ...recentTv, ...anime }),
+    tmdbList(env, "/discover/movie", { ...futureMovie, ...anime }),
+    tmdbList(env, "/discover/tv", { ...futureTv, ...anime })
+  ]);
+  const pick = (xs, n, threshold = minPop) => xs.filter((x) => (x.popularity ?? 0) >= threshold && (x.vote_average ?? 0) >= minRating && x.poster_path).slice(0, n);
+  const add = (items, type, event) => {
+    for (const item of items) {
+      const identity = `${type}:${item.id}`;
+      if (seenMedia.has(identity)) continue;
+      seenMedia.add(identity);
+      const label = isAnime(item) ? "anime" : type === "movie" ? "movie" : "show";
+      const prefix = event === "release" ? `New ${label}` : event === "soon" ? "Coming soon" : "Trending";
+      const card = buildReleaseCard(env, item, type, event);
+      const date = type === "movie" ? item.release_date : item.first_air_date;
+      rows.push({
+        kind: "release",
+        title: `${prefix}: ${itemTitle(item)}${event === "soon" ? "" : ratingNote(item)}`,
+        body: event === "soon" ? `${type === "movie" ? "Releases" : "Starts"} ${date || "soon"}. ${short(item.overview, 130)}`.trim() : short(item.overview, 160) || "New release information from TMDB.",
+        image_url: item.poster_path || null,
+        link: `/${type === "movie" ? "movies" : "tv"}/${item.id}`,
+        media_id: item.id,
+        media_type: type,
+        dedupe_key: card.key,
+        expires_at: inDays(event === "release" ? 30 : 14)
+      });
+      cards.set(card.key, card);
+    }
+  };
+  add(pick(newMovies, max), "movie", "release");
+  add(pick(newShows, Math.max(1, Math.floor(max / 2))), "tv", "release");
+  add(pick(newAnimeMovies, animeMax, minAnimePop), "movie", "release");
+  add(pick(newAnimeShows, animeMax, minAnimePop), "tv", "release");
+  add(pick(soonMovies, 3), "movie", "soon");
+  add(pick(soonShows, 2), "tv", "soon");
+  add(pick(soonAnimeMovies, Math.min(2, animeMax), minAnimePop), "movie", "soon");
+  add(pick(soonAnimeShows, Math.min(2, animeMax), minAnimePop), "tv", "soon");
+  for (const item of pick(hot, 2)) {
+    if (item.media_type !== "movie" && item.media_type !== "tv") continue;
+    add([item], item.media_type, "trending");
+  }
+  const added = rows.length ? await db.insert("site_notifications", rows, "dedupe_key") : [];
+  if (added.length) await db.audit("bot", "releases_added", { count: added.length });
+  if (notify) {
+    const newCards = added.map((row) => cards.get(row.dedupe_key)).filter((card) => !!card);
+    await deliverCards(env, db, pending, newCards);
+  }
+  return added.map((row) => row.title);
 }
 
 // src/jobs/digest.ts
@@ -933,7 +997,7 @@ var COMMANDS = [
   ["unschedule", "Cancel a scheduled announcement by id"],
   ["notifications", "Latest notifications with ids"],
   ["delnotif", "Delete a notification by id"],
-  ["releases", "Check for new releases now"],
+  ["releases", "Check new releases now and send poster alerts"],
   ["trending", "TMDB trending this week: /trending movie|tv|all"],
   ["search", "Search TMDB: /search movie name"],
   ["find", "Search EVERYTHING (users, movies, comments, bell, feedback)"],
@@ -1143,9 +1207,8 @@ ${formatHealth(h)}
       return gone.length ? `\u{1F5D1} Deleted notification #${id}.` : `No notification #${id}.`;
     }
     case "releases": {
-      const added = await runReleases(env, db, false);
-      return added.length ? `\u2705 Added ${added.length}:
-` + added.map((t) => `\u2022 ${esc(t)}`).join("\n") : "Nothing new to add right now.";
+      const added = await runReleases(env, db, true);
+      return added.length ? `\u2705 Added ${added.length} new title notification(s). Poster alerts are sent separately.` : "No new titles to announce. Any pending poster alerts were retried.";
     }
     case "trending": {
       const kindArg = args.trim().toLowerCase();

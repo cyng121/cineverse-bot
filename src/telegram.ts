@@ -5,8 +5,12 @@ import { chunkText, sleep } from './util.ts';
 export const esc = (s: unknown) =>
   String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+export type InlineButton = { text: string } & (
+  { callback_data: string; url?: never } | { url: string; callback_data?: never }
+);
+
 export interface InlineKeyboard {
-  inline_keyboard: { text: string; callback_data: string }[][];
+  inline_keyboard: InlineButton[][];
 }
 
 /**
@@ -100,7 +104,9 @@ export async function sendPhotoOrText(
       return true;
     }
   }
-  const plain = photoUrl ? `${html}\n\n🖼 ${esc(photoUrl)}` : html;
+  const plain = photoUrl
+    ? `${html}\n\n🖼 <a href="${esc(photoUrl).replace(/"/g, '&quot;')}">View poster</a>`
+    : html;
   const r = await tg(env, 'sendMessage', {
     chat_id: chatId,
     text: plain.slice(0, 3900),

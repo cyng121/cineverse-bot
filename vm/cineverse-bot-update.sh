@@ -7,6 +7,7 @@ SRC="/root/cineverse-bot-v22"
 BRANCH="arena/9de56f7b-anihosts-manga-selfhsoting"
 REPO_URL="https://github.com/cyng121/anihosts-manga-selfhsoting.git"
 PATCH="/root/cineverse-bot-local.patch"
+POSTER_PATCH="/root/cineverse-bot-poster-alerts.patch"
 DEPLOY="/root/cineverse-bot"
 ENV_FILE="/root/cineverse-bot.env"
 
@@ -26,6 +27,9 @@ git reset --hard FETCH_HEAD
 
 if [ -f "$PATCH" ]; then
   git apply "$PATCH"
+fi
+if [ -f "$POSTER_PATCH" ]; then
+  git apply "$POSTER_PATCH"
 fi
 
 cd "$SRC/cineverse-bot"
