@@ -8,6 +8,7 @@ BRANCH="arena/9de56f7b-anihosts-manga-selfhsoting"
 REPO_URL="https://github.com/cyng121/anihosts-manga-selfhsoting.git"
 PATCH="/root/cineverse-bot-local.patch"
 POSTER_PATCH="/root/cineverse-bot-poster-alerts.patch"
+CHANNEL_PATCH="/root/cineverse-bot-channel.patch"
 DEPLOY="/root/cineverse-bot"
 ENV_FILE="/root/cineverse-bot.env"
 
@@ -30,6 +31,9 @@ if [ -f "$PATCH" ]; then
 fi
 if [ -f "$POSTER_PATCH" ]; then
   git apply "$POSTER_PATCH"
+fi
+if [ -f "$CHANNEL_PATCH" ]; then
+  git apply "$CHANNEL_PATCH"
 fi
 
 cd "$SRC/cineverse-bot"

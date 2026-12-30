@@ -2,6 +2,7 @@ import type { Env } from '../env.ts';
 import { num } from '../env.ts';
 import { Db, authHeaders } from '../supabase.ts';
 import { notifyAdmins, esc } from '../telegram.ts';
+import { enqueueChannel, recordChannelSiteStatus, channelSiteButton } from '../channel.ts';
 
 interface Check { name: string; url: string; headers?: Record<string, string>; okIf?: (s: number) => boolean }
 export interface CheckResult { name: string; ok: boolean; status: number | string; ms: number }
@@ -47,6 +48,8 @@ export function summariseUptime(rows: HistoryRow[]): { name: string; pct: number
 export async function runHealth(env: Env, db: Db, alert: boolean): Promise<CheckResult[]> {
   const results = await Promise.all(checks(env).map(runOne));
   if (!alert) return results;
+  const website = results.find((result) => result.name === 'Website');
+  if (website) await recordChannelSiteStatus(db, website.ok);
 
   // v2: keep a short history for /uptime (sql/002). Best effort — the bot
   // still works on a v1-only database.
@@ -66,6 +69,10 @@ export async function runHealth(env: Env, db: Db, alert: boolean): Promise<Check
         await db.setState(key, { fails, down: true, since: new Date().toISOString() });
         await notifyAdmins(env, `🔴 <b>${esc(r.name)} is DOWN</b>\nStatus: ${esc(r.status)} (${r.ms} ms)`);
         await db.audit('bot', 'health_down', { name: r.name, status: r.status });
+        if (r.name === 'Website') await enqueueChannel(env, db, `website-down:${Date.now()}`, {
+          html: '🔴 <b>AnixTV is temporarily unavailable</b>\n\nWe’ll post an update when the website is back.',
+          keyboard: channelSiteButton(env),
+        });
       } else {
         await db.setState(key, { ...prev, fails });
       }
@@ -74,6 +81,10 @@ export async function runHealth(env: Env, db: Db, alert: boolean): Promise<Check
         const mins = prev.since ? Math.round((Date.now() - Date.parse(prev.since)) / 60000) : 0;
         await notifyAdmins(env, `🟢 <b>${esc(r.name)} is back</b> (down about ${mins} min)`);
         await db.audit('bot', 'health_recovered', { name: r.name });
+        if (r.name === 'Website') await enqueueChannel(env, db, `website-up:${prev.since || Date.now()}`, {
+          html: '🟢 <b>AnixTV is back online</b>\n\nThe website is responding again.',
+          keyboard: channelSiteButton(env),
+        });
       }
       if (prev.fails !== 0 || prev.down) await db.setState(key, { fails: 0, down: false });
     }

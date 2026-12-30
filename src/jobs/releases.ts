@@ -4,6 +4,7 @@ import { Db } from '../supabase.ts';
 import { sendPhotoOrText } from '../telegram.ts';
 import { tmdbList, trending, itemTitle, type MediaType, type TmdbItem } from '../tmdb.ts';
 import { buildReleaseCard, isAnime, type ReleaseCard, type ReleaseEvent } from './releaseCards.ts';
+import { enqueueChannel } from '../channel.ts';
 
 const day = (offset: number) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
 const inDays = (n: number) => new Date(Date.now() + n * 86400000).toISOString();
@@ -15,6 +16,7 @@ const ratingNote = (m: TmdbItem) => (m.vote_average ? ` ★${m.vote_average.toFi
 const QUEUE_KEY = 'release_photo_outbox_v1';
 
 interface NotificationRow {
+  created_at?: string;
   kind: 'release';
   title: string;
   body: string;
@@ -155,6 +157,10 @@ async function collectReleases(env: Env, db: Db, notify: boolean): Promise<strin
     // remain deduplicated even after this formatter is deployed.
     const newCards = added.map((row) => cards.get(row.dedupe_key)).filter((card): card is ReleaseCard => !!card);
     await deliverCards(env, db, pending, newCards);
+    for (const row of added) {
+      const card = cards.get(row.dedupe_key);
+      if (card) await enqueueChannel(env, db, `notification:${row.id}`, card, row.created_at);
+    }
   }
   return added.map((row) => row.title);
 }

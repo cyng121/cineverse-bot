@@ -13,8 +13,12 @@ import {
 } from './tmdb.ts';
 import { formatTitleDetail, formatCredits, formatProviders, formatSeason, formatEpisode, formatPerson, listLine, ratingText } from './format.ts';
 import { humanMins } from './moderation.ts';
+import { beginChannelSetup, connectChannel, disconnectChannel, drainChannelOutbox, getChannel } from './channel.ts';
 
 export const COMMANDS: [string, string][] = [
+  ['connectchannel', 'Connect a channel: /connectchannel then forward a post'],
+  ['channel', 'Show the connected public broadcast channel'],
+  ['disconnectchannel', 'Stop posting to the public channel'],
   ['status', 'Site health and quick numbers'],
   ['stats', 'Users, comments, notifications'],
   ['health', 'Check website, Supabase and TMDB now'],
@@ -126,6 +130,26 @@ export const replyText = (r: CommandReply): string => (typeof r === 'string' ? r
 
 export async function handleCommand(env: Env, db: Db, actor: string, cmd: string, args: string): Promise<CommandReply> {
   switch (cmd) {
+    case 'connectchannel': {
+      const ownerId = actor.replace(/^telegram:/, '');
+      if (!args.trim()) {
+        await beginChannelSetup(env, db, ownerId);
+        return 'Forward one post from your channel to this private bot chat within an hour. The bot must be an admin with Post Messages permission.';
+      }
+      const channel = await connectChannel(env, db, ownerId, args.trim());
+      await drainChannelOutbox(env, db);
+      return `✅ Connected <b>${esc(channel.title)}</b>. Public updates go there; admin commands stay private.`;
+    }
+    case 'channel': {
+      const channel = await getChannel(db);
+      return channel
+        ? `📣 <b>${esc(channel.title)}</b>\nChannel ID: <code>${esc(channel.chatId)}</code>\nRelease posters, published site updates, website status changes and a daily uptime summary.\n/disconnectchannel stops posting.`
+        : 'No channel connected. Forward any post from your channel to this private bot chat. The bot must be an admin with Post Messages permission.';
+    }
+    case 'disconnectchannel':
+      await disconnectChannel(env, db, actor.replace(/^telegram:/, ''));
+      return '✅ Channel posting stopped.';
+
     case 'start':
     case 'help':
       return helpText();

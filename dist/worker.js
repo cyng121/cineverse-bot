@@ -294,75 +294,6 @@ async function deleteFeedbackImage(env, imageUrl) {
   });
 }
 
-// src/jobs/health.ts
-function checks(env) {
-  const sb = authHeaders(env.SUPABASE_SERVICE_ROLE_KEY);
-  return [
-    { name: "Website", url: env.SITE_URL, okIf: (s) => s >= 200 && s < 400 },
-    { name: "Supabase database", url: `${env.SUPABASE_URL}/rest/v1/profiles?select=id&limit=1`, headers: sb },
-    { name: "Supabase auth", url: `${env.SUPABASE_URL}/auth/v1/health`, headers: { apikey: env.SUPABASE_SERVICE_ROLE_KEY } },
-    { name: "TMDB API", url: "https://api.themoviedb.org/3/configuration", headers: { Authorization: `Bearer ${env.TMDB_READ_TOKEN}` } }
-  ];
-}
-async function runOne(c) {
-  const t0 = Date.now();
-  try {
-    const res = await fetch(c.url, { headers: c.headers, signal: AbortSignal.timeout(8e3), redirect: "follow" });
-    const ok = (c.okIf ?? ((s) => s === 200))(res.status);
-    return { name: c.name, ok, status: res.status, ms: Date.now() - t0 };
-  } catch (e) {
-    return { name: c.name, ok: false, status: e.name === "TimeoutError" ? "timeout" : "unreachable", ms: Date.now() - t0 };
-  }
-}
-function summariseUptime(rows) {
-  const by = /* @__PURE__ */ new Map();
-  for (const r of rows) {
-    const cur = by.get(r.check_name) ?? { ok: 0, total: 0 };
-    cur.total++;
-    if (r.ok) cur.ok++;
-    by.set(r.check_name, cur);
-  }
-  return [...by.entries()].map(([name, v]) => ({ name, pct: v.total ? Math.round(v.ok / v.total * 1e3) / 10 : 100, total: v.total })).sort((a, b) => a.pct - b.pct);
-}
-async function runHealth(env, db, alert) {
-  const results = await Promise.all(checks(env).map(runOne));
-  if (!alert) return results;
-  await db.insert("bot_health_history", results.map((r) => ({
-    check_name: r.name,
-    ok: r.ok,
-    status: String(r.status),
-    ms: r.ms
-  }))).catch(() => {
-  });
-  const threshold = Math.max(1, Math.trunc(num(env.HEALTH_FAIL_THRESHOLD, 2)));
-  for (const r of results) {
-    const key = `health:${r.name}`;
-    const prev = await db.getState(key) ?? { fails: 0, down: false };
-    if (!r.ok) {
-      const fails = prev.fails + 1;
-      if (fails >= threshold && !prev.down) {
-        await db.setState(key, { fails, down: true, since: (/* @__PURE__ */ new Date()).toISOString() });
-        await notifyAdmins(env, `\u{1F534} <b>${esc(r.name)} is DOWN</b>
-Status: ${esc(r.status)} (${r.ms} ms)`);
-        await db.audit("bot", "health_down", { name: r.name, status: r.status });
-      } else {
-        await db.setState(key, { ...prev, fails });
-      }
-    } else {
-      if (prev.down) {
-        const mins = prev.since ? Math.round((Date.now() - Date.parse(prev.since)) / 6e4) : 0;
-        await notifyAdmins(env, `\u{1F7E2} <b>${esc(r.name)} is back</b> (down about ${mins} min)`);
-        await db.audit("bot", "health_recovered", { name: r.name });
-      }
-      if (prev.fails !== 0 || prev.down) await db.setState(key, { fails: 0, down: false });
-    }
-  }
-  return results;
-}
-function formatHealth(rs) {
-  return rs.map((r) => `${r.ok ? "\u{1F7E2}" : "\u{1F534}"} ${esc(r.name)}: ${esc(r.status)} (${r.ms} ms)${r.ok && r.ms >= 3e3 ? " \u{1F40C} slow" : ""}`).join("\n");
-}
-
 // src/tmdb.ts
 var titleOf = (m) => m.title || m.name || "Untitled";
 async function tmdbGet(env, path, params) {
@@ -435,9 +366,338 @@ async function resolveTitleId(env, type, text) {
   return items[0]?.id ?? null;
 }
 
+// src/channel.ts
+var CONFIG = "broadcast_channel_v1";
+var DAY = 864e5;
+var getChannel = (db) => db.getState(CONFIG);
+var setupKey = (owner) => `channel_setup_pending:${owner}`;
+var ownerAllowed = (env, id) => list(env.ADMIN_CHAT_IDS).includes(id);
+function boundedHtml(value, max) {
+  let result = "";
+  for (const character of (value ?? "").replace(/\s+/g, " ").trim()) {
+    const encoded = esc(character);
+    if (result.length + encoded.length > max - 1) return result + "\u2026";
+    result += encoded;
+  }
+  return result;
+}
+function channelSiteButton(env, link) {
+  const base = new URL(env.SITE_URL);
+  let url = base.href;
+  try {
+    const candidate = new URL(link || "/", base);
+    if (candidate.origin === base.origin && /^https?:$/.test(candidate.protocol)) url = candidate.href;
+  } catch {
+  }
+  return { inline_keyboard: [[{ text: "\u{1F517} Open AnixTV", url }]] };
+}
+function invitation(raw) {
+  return raw && /^https:\/\/t\.me\/(?:\+[A-Za-z0-9_-]+|[A-Za-z0-9_]+)$/.test(raw) ? raw : void 0;
+}
+async function beginChannelSetup(env, db, ownerId, joinUrl) {
+  if (!ownerAllowed(env, ownerId)) throw new Error("Owner access required");
+  await db.setState(setupKey(ownerId), { at: Date.now(), joinUrl: invitation(joinUrl) });
+}
+async function connectChannel(env, db, ownerId, target, joinUrl) {
+  if (!ownerAllowed(env, ownerId)) throw new Error("Owner access required");
+  if (!/^(@[A-Za-z0-9_]+|-100\d+)$/.test(target)) {
+    throw new Error("Use a channel @username or forward a channel post after /connectchannel.");
+  }
+  const [me, chat] = await Promise.all([
+    tg(env, "getMe", {}),
+    tg(env, "getChat", { chat_id: target })
+  ]);
+  if (!me?.ok || !chat?.ok || chat.result.type !== "channel") {
+    throw new Error("Channel not found. Add this bot as a channel administrator first.");
+  }
+  const chatId = String(chat.result.id);
+  const [owner, bot] = await Promise.all([
+    tg(env, "getChatMember", { chat_id: chatId, user_id: ownerId }),
+    tg(env, "getChatMember", { chat_id: chatId, user_id: me.result.id })
+  ]);
+  if (!owner?.ok || !["creator", "administrator"].includes(owner.result.status)) {
+    throw new Error("Your Telegram account must own or administer this channel.");
+  }
+  if (!bot?.ok || bot.result.status !== "administrator" || !bot.result.can_post_messages) {
+    throw new Error("Enable Post Messages for the bot in the channel administrators settings.");
+  }
+  const old = await getChannel(db);
+  const resolvedJoin = invitation(joinUrl) || invitation(env.CHANNEL_JOIN_URL) || (chat.result.username ? `https://t.me/${chat.result.username}` : void 0);
+  if (old?.chatId === chatId) {
+    const updated = old.joinUrl || !resolvedJoin ? old : { ...old, joinUrl: resolvedJoin };
+    if (updated !== old) await db.setState(CONFIG, updated);
+    await db.setState(setupKey(ownerId), { at: 0 });
+    return updated;
+  }
+  const newest = await db.select("site_notifications", "select=id&order=id.desc&limit=1");
+  const config = {
+    chatId,
+    ownerId,
+    title: String(chat.result.title || "AnixTV Updates"),
+    connectedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    joinUrl: resolvedJoin
+  };
+  await db.setState(`channel_feed:${chatId}`, { id: newest[0]?.id ?? 0 });
+  await db.setState(CONFIG, config);
+  await db.setState(setupKey(ownerId), { at: 0 });
+  await enqueueChannel(env, db, "welcome", {
+    html: "\u{1F3AC} <b>Welcome to AnixTV Updates</b>\n\n\u{1F338} Movie, TV and anime release posters\n\u{1F5D3}\uFE0F Upcoming titles\n\u{1F680} Published site updates\n\u{1F7E2} Website availability updates\n\nReact to posts to let us know what you like!\n\n<i>Release information comes from TMDB. Release checks run every 6 hours.</i>",
+    keyboard: channelSiteButton(env)
+  });
+  await db.audit(`telegram:${ownerId}`, "channel_connected", { chat_id: chatId });
+  return config;
+}
+async function handleChannelForward(env, db, message) {
+  if (message?.chat?.type !== "private" || String(message?.from?.id) !== String(message.chat.id) || !ownerAllowed(env, String(message.from.id))) return null;
+  const forwarded = message.forward_origin?.type === "channel" ? message.forward_origin.chat : message.forward_from_chat;
+  if (forwarded?.type !== "channel") return null;
+  const ownerId = String(message.from.id);
+  const pending = await db.getState(setupKey(ownerId));
+  const pendingValid = !!pending && Date.now() - pending.at <= 36e5;
+  const existing = await getChannel(db);
+  if (!pendingValid && existing && existing.chatId !== String(forwarded.id)) {
+    return "A different channel is already connected. Send /connectchannel to switch, then forward a post from the new channel.";
+  }
+  const config = await connectChannel(env, db, ownerId, String(forwarded.id), pendingValid ? pending.joinUrl : void 0);
+  await drainChannelOutbox(env, db);
+  return `\u2705 Connected <b>${esc(config.title)}</b>.
+New release posters, published site updates and website status changes will be posted there.
+Your admin commands and profile/user alerts stay in this private chat.`;
+}
+async function disconnectChannel(env, db, ownerId) {
+  if (!ownerAllowed(env, ownerId)) throw new Error("Owner access required");
+  await db.setState(CONFIG, null);
+  await db.setState(setupKey(ownerId), { at: 0 });
+}
+async function enqueueChannel(_env, db, eventId, message, sourceCreatedAt) {
+  const config = await getChannel(db);
+  if (!config || sourceCreatedAt && Date.parse(sourceCreatedAt) < Date.parse(config.connectedAt)) return;
+  const value = {
+    ...message,
+    chatId: config.chatId,
+    done: false,
+    attempts: 0,
+    expiresAt: new Date(Date.now() + 7 * DAY).toISOString()
+  };
+  await db.insert("bot_state", {
+    key: `channel_out:${config.chatId}:${eventId}`,
+    value,
+    updated_at: (/* @__PURE__ */ new Date()).toISOString()
+  }, "key");
+}
+function channelNotice(env, notice) {
+  const release = notice.kind === "release";
+  return {
+    html: `${release ? "\u{1F3AC}" : "\u{1F680}"} <b>${release ? "ANIXTV RELEASES" : "ANIXTV SITE UPDATE"}</b>
+
+<b>${boundedHtml(notice.title, 220)}</b>
+
+${boundedHtml(notice.body, 420)}`,
+    photo: release ? posterUrl(notice.image_url) || null : null,
+    keyboard: channelSiteButton(env, notice.link)
+  };
+}
+var feedRun = null;
+function runChannelFeed(env, db) {
+  if (feedRun) return feedRun;
+  const run = (async () => {
+    const config = await getChannel(db);
+    if (!config) return;
+    const key = `channel_feed:${config.chatId}`;
+    const cursor = await db.getState(key);
+    if (!cursor) throw new Error("Channel feed baseline missing; reconnect the channel.");
+    const notices = await db.select(
+      "site_notifications",
+      `id=gt.${cursor.id}&order=id.asc&limit=100&select=id,kind,title,body,image_url,link,created_at,expires_at`
+    );
+    for (const notice of notices) {
+      if (["release", "update", "announcement"].includes(notice.kind) && (!notice.expires_at || Date.parse(notice.expires_at) > Date.now())) {
+        await enqueueChannel(env, db, `notification:${notice.id}`, channelNotice(env, notice), notice.created_at);
+      }
+      await db.setState(key, { id: notice.id });
+    }
+  })();
+  feedRun = run;
+  const clear = () => {
+    if (feedRun === run) feedRun = null;
+  };
+  void run.then(clear, clear);
+  return run;
+}
+var lastPost = 0;
+async function post(env, chatId, method, data) {
+  const delay = lastPost + 1100 - Date.now();
+  if (delay > 0) await sleep(delay);
+  lastPost = Date.now();
+  return tg(env, method, { chat_id: chatId, ...data });
+}
+var deliveryRun = null;
+function drainChannelOutbox(env, db) {
+  if (deliveryRun) return deliveryRun;
+  const run = (async () => {
+    const config = await getChannel(db);
+    if (!config) return;
+    const rows = await db.select(
+      "bot_state",
+      `key=like.channel_out:${config.chatId}:*&value->>done=eq.false&select=key,value&order=updated_at.asc&limit=20`
+    );
+    for (const row of rows) {
+      if ((await getChannel(db))?.chatId !== config.chatId) return;
+      const event = row.value;
+      if (event.chatId !== config.chatId) continue;
+      if (Date.parse(event.expiresAt) <= Date.now()) {
+        await db.setState(row.key, { ...event, done: true });
+        continue;
+      }
+      let result;
+      const markup = event.keyboard ? { reply_markup: event.keyboard } : {};
+      if (event.photo) {
+        result = await post(env, config.chatId, "sendPhoto", {
+          photo: event.photo,
+          caption: event.html,
+          parse_mode: "HTML",
+          ...markup
+        });
+      }
+      if (!result?.ok && result?.error_code !== 403) {
+        result = await post(env, config.chatId, "sendMessage", {
+          text: event.html,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          ...markup
+        });
+      }
+      event.attempts++;
+      if (result?.ok) {
+        event.done = true;
+        event.messageId = result.result?.message_id;
+      }
+      await db.setState(row.key, event);
+      if (!result?.ok) {
+        const last = await db.getState("channel_delivery_warning");
+        if (!last || Date.now() - last.at > 36e5) {
+          await db.setState("channel_delivery_warning", { at: Date.now() });
+          await notifyAdmins(env, "\u26A0\uFE0F A channel post is waiting for retry. Check the bot\u2019s Post Messages permission in your channel.");
+        }
+        if (result?.error_code === 403) return;
+      }
+    }
+  })();
+  deliveryRun = run;
+  const clear = () => {
+    if (deliveryRun === run) deliveryRun = null;
+  };
+  void run.then(clear, clear);
+  return run;
+}
+async function recordChannelSiteStatus(db, online) {
+  const old = await db.getState("channel_site_status_v1");
+  const samples = (old?.samples ?? []).filter((sample) => sample.at > Date.now() - DAY);
+  samples.push({ at: Date.now(), ok: online });
+  await db.setState("channel_site_status_v1", {
+    online,
+    checkedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    samples: samples.slice(-300)
+  });
+}
+async function channelDailyStatus(env, db) {
+  const status = await db.getState("channel_site_status_v1");
+  if (!status || Date.now() - Date.parse(status.checkedAt) > 15 * 6e4) return;
+  const samples = status.samples.filter((sample) => sample.at > Date.now() - DAY);
+  if (!samples.length) return;
+  const pct = (100 * samples.filter((sample) => sample.ok).length / samples.length).toFixed(1);
+  await enqueueChannel(env, db, `daily-status:${(/* @__PURE__ */ new Date()).toISOString().slice(0, 10)}`, {
+    html: `${status.online ? "\u{1F7E2}" : "\u{1F534}"} <b>AnixTV daily website status</b>
+
+Website: ${status.online ? "Online" : "Temporarily unavailable"}
+\u{1F4CA} Sampled uptime: <b>${pct}%</b>
+<i>Based on available website checks from the last 24 hours.</i>`,
+    keyboard: channelSiteButton(env)
+  });
+}
+
+// src/jobs/health.ts
+function checks(env) {
+  const sb = authHeaders(env.SUPABASE_SERVICE_ROLE_KEY);
+  return [
+    { name: "Website", url: env.SITE_URL, okIf: (s) => s >= 200 && s < 400 },
+    { name: "Supabase database", url: `${env.SUPABASE_URL}/rest/v1/profiles?select=id&limit=1`, headers: sb },
+    { name: "Supabase auth", url: `${env.SUPABASE_URL}/auth/v1/health`, headers: { apikey: env.SUPABASE_SERVICE_ROLE_KEY } },
+    { name: "TMDB API", url: "https://api.themoviedb.org/3/configuration", headers: { Authorization: `Bearer ${env.TMDB_READ_TOKEN}` } }
+  ];
+}
+async function runOne(c) {
+  const t0 = Date.now();
+  try {
+    const res = await fetch(c.url, { headers: c.headers, signal: AbortSignal.timeout(8e3), redirect: "follow" });
+    const ok = (c.okIf ?? ((s) => s === 200))(res.status);
+    return { name: c.name, ok, status: res.status, ms: Date.now() - t0 };
+  } catch (e) {
+    return { name: c.name, ok: false, status: e.name === "TimeoutError" ? "timeout" : "unreachable", ms: Date.now() - t0 };
+  }
+}
+function summariseUptime(rows) {
+  const by = /* @__PURE__ */ new Map();
+  for (const r of rows) {
+    const cur = by.get(r.check_name) ?? { ok: 0, total: 0 };
+    cur.total++;
+    if (r.ok) cur.ok++;
+    by.set(r.check_name, cur);
+  }
+  return [...by.entries()].map(([name, v]) => ({ name, pct: v.total ? Math.round(v.ok / v.total * 1e3) / 10 : 100, total: v.total })).sort((a, b) => a.pct - b.pct);
+}
+async function runHealth(env, db, alert) {
+  const results = await Promise.all(checks(env).map(runOne));
+  if (!alert) return results;
+  const website = results.find((result) => result.name === "Website");
+  if (website) await recordChannelSiteStatus(db, website.ok);
+  await db.insert("bot_health_history", results.map((r) => ({
+    check_name: r.name,
+    ok: r.ok,
+    status: String(r.status),
+    ms: r.ms
+  }))).catch(() => {
+  });
+  const threshold = Math.max(1, Math.trunc(num(env.HEALTH_FAIL_THRESHOLD, 2)));
+  for (const r of results) {
+    const key = `health:${r.name}`;
+    const prev = await db.getState(key) ?? { fails: 0, down: false };
+    if (!r.ok) {
+      const fails = prev.fails + 1;
+      if (fails >= threshold && !prev.down) {
+        await db.setState(key, { fails, down: true, since: (/* @__PURE__ */ new Date()).toISOString() });
+        await notifyAdmins(env, `\u{1F534} <b>${esc(r.name)} is DOWN</b>
+Status: ${esc(r.status)} (${r.ms} ms)`);
+        await db.audit("bot", "health_down", { name: r.name, status: r.status });
+        if (r.name === "Website") await enqueueChannel(env, db, `website-down:${Date.now()}`, {
+          html: "\u{1F534} <b>AnixTV is temporarily unavailable</b>\n\nWe\u2019ll post an update when the website is back.",
+          keyboard: channelSiteButton(env)
+        });
+      } else {
+        await db.setState(key, { ...prev, fails });
+      }
+    } else {
+      if (prev.down) {
+        const mins = prev.since ? Math.round((Date.now() - Date.parse(prev.since)) / 6e4) : 0;
+        await notifyAdmins(env, `\u{1F7E2} <b>${esc(r.name)} is back</b> (down about ${mins} min)`);
+        await db.audit("bot", "health_recovered", { name: r.name });
+        if (r.name === "Website") await enqueueChannel(env, db, `website-up:${prev.since || Date.now()}`, {
+          html: "\u{1F7E2} <b>AnixTV is back online</b>\n\nThe website is responding again.",
+          keyboard: channelSiteButton(env)
+        });
+      }
+      if (prev.fails !== 0 || prev.down) await db.setState(key, { fails: 0, down: false });
+    }
+  }
+  return results;
+}
+function formatHealth(rs) {
+  return rs.map((r) => `${r.ok ? "\u{1F7E2}" : "\u{1F534}"} ${esc(r.name)}: ${esc(r.status)} (${r.ms} ms)${r.ok && r.ms >= 3e3 ? " \u{1F40C} slow" : ""}`).join("\n");
+}
+
 // src/jobs/releaseCards.ts
 var isAnime = (item) => item.original_language === "ja" && (item.genre_ids ?? []).includes(16);
-function boundedHtml(value, budget) {
+function boundedHtml2(value, budget) {
   let result = "";
   for (const character of (value ?? "").replace(/\s+/g, " ").trim()) {
     const encoded = esc(character);
@@ -459,12 +719,12 @@ function buildReleaseCard(env, item, type, event) {
   const lines = [
     `${icon} <b>${heading}</b>`,
     "",
-    `<b>${boundedHtml(itemTitle(item), 200)}${year}</b>`,
+    `<b>${boundedHtml2(itemTitle(item), 200)}${year}</b>`,
     `\u{1F39E}\uFE0F ${category}`,
     `\u2B50 TMDB: ${rating}`,
     `\u{1F4C5} ${dateLabel}: ${date || "To be announced"}`,
     "",
-    boundedHtml(item.overview || "More details are available on AnixTV.", 420),
+    boundedHtml2(item.overview || "More details are available on AnixTV.", 420),
     "",
     "<i>Release information from TMDB.</i>"
   ];
@@ -594,15 +854,19 @@ async function collectReleases(env, db, notify) {
   if (notify) {
     const newCards = added.map((row) => cards.get(row.dedupe_key)).filter((card) => !!card);
     await deliverCards(env, db, pending, newCards);
+    for (const row of added) {
+      const card = cards.get(row.dedupe_key);
+      if (card) await enqueueChannel(env, db, `notification:${row.id}`, card, row.created_at);
+    }
   }
   return added.map((row) => row.title);
 }
 
 // src/jobs/digest.ts
-var DAY = 864e5;
+var DAY2 = 864e5;
 var sinceIso = (msAgo) => new Date(Date.now() - msAgo).toISOString();
 async function runDigest(env, db) {
-  const since = sinceIso(DAY);
+  const since = sinceIso(DAY2);
   const soft = async (fn) => {
     try {
       return await fn();
@@ -647,18 +911,23 @@ async function runCleanup(db) {
     }
   };
   await step("expired notifications", "site_notifications", `expires_at=lte.${now}`);
-  await step("old audit rows", "bot_audit_log", `created_at=lt.${sinceIso(90 * DAY)}`);
-  await step("old health history", "bot_health_history", `created_at=lt.${sinceIso(30 * DAY)}`);
-  await step("old processed updates", "bot_processed_updates", `processed_at=lt.${sinceIso(7 * DAY)}`);
+  await step("old audit rows", "bot_audit_log", `created_at=lt.${sinceIso(90 * DAY2)}`);
+  await step("old health history", "bot_health_history", `created_at=lt.${sinceIso(30 * DAY2)}`);
+  await step("old processed updates", "bot_processed_updates", `processed_at=lt.${sinceIso(7 * DAY2)}`);
   await step(
     "old AI rate counters",
     "bot_state",
-    `key=like.${encodeURIComponent("ai_rate:*")}&updated_at=lt.${sinceIso(7 * DAY)}`
+    `key=like.${encodeURIComponent("ai_rate:*")}&updated_at=lt.${sinceIso(7 * DAY2)}`
   );
   await step(
     "stale chat fallbacks",
     "bot_state",
-    `key=like.${encodeURIComponent("chat:*")}&updated_at=lt.${sinceIso(30 * DAY)}`
+    `key=like.${encodeURIComponent("chat:*")}&updated_at=lt.${sinceIso(30 * DAY2)}`
+  );
+  await step(
+    "old channel delivery records",
+    "bot_state",
+    `key=like.${encodeURIComponent("channel_out:*")}&updated_at=lt.${sinceIso(14 * DAY2)}`
   );
   return parts.length ? `\u{1F9F9} Cleaned up \u2014 ${parts.join(", ")}.` : "\u{1F9F9} Nothing to clean up.";
 }
@@ -985,6 +1254,9 @@ function findSpamWindow(rows) {
 
 // src/commands.ts
 var COMMANDS = [
+  ["connectchannel", "Connect a channel: /connectchannel then forward a post"],
+  ["channel", "Show the connected public broadcast channel"],
+  ["disconnectchannel", "Stop posting to the public channel"],
   ["status", "Site health and quick numbers"],
   ["stats", "Users, comments, notifications"],
   ["health", "Check website, Supabase and TMDB now"],
@@ -1079,6 +1351,26 @@ var ilikeSafe = (s) => s.replace(/[%_*(),]/g, " ").replace(/\s+/g, " ").trim();
 var replyText = (r) => typeof r === "string" ? r : r.text;
 async function handleCommand(env, db, actor, cmd, args) {
   switch (cmd) {
+    case "connectchannel": {
+      const ownerId = actor.replace(/^telegram:/, "");
+      if (!args.trim()) {
+        await beginChannelSetup(env, db, ownerId);
+        return "Forward one post from your channel to this private bot chat within an hour. The bot must be an admin with Post Messages permission.";
+      }
+      const channel = await connectChannel(env, db, ownerId, args.trim());
+      await drainChannelOutbox(env, db);
+      return `\u2705 Connected <b>${esc(channel.title)}</b>. Public updates go there; admin commands stay private.`;
+    }
+    case "channel": {
+      const channel = await getChannel(db);
+      return channel ? `\u{1F4E3} <b>${esc(channel.title)}</b>
+Channel ID: <code>${esc(channel.chatId)}</code>
+Release posters, published site updates, website status changes and a daily uptime summary.
+/disconnectchannel stops posting.` : "No channel connected. Forward any post from your channel to this private bot chat. The bot must be an admin with Post Messages permission.";
+    }
+    case "disconnectchannel":
+      await disconnectChannel(env, db, actor.replace(/^telegram:/, ""));
+      return "\u2705 Channel posting stopped.";
     case "start":
     case "help":
       return helpText();
@@ -1779,6 +2071,27 @@ ${queued.join("\n")}` : "") + (warn.length ? "\n\n\u26A0\uFE0F " + warn.join("\n
   return lines.length;
 }
 
+// src/botMenus.ts
+async function configureCommandMenus(env) {
+  const publicCommands = [
+    { command: "start", description: "About AnixTV updates" },
+    { command: "help", description: "Where to follow AnixTV updates" }
+  ];
+  const set = async (scope, commands) => {
+    const result = await tg(env, "setMyCommands", { scope, commands });
+    if (!result?.ok) throw new Error("Telegram command menu configuration failed");
+  };
+  await set({ type: "default" }, publicCommands);
+  await set({ type: "all_private_chats" }, publicCommands);
+  await set({ type: "all_group_chats" }, []);
+  for (const chatId of new Set(list(env.ADMIN_CHAT_IDS))) {
+    await set(
+      { type: "chat", chat_id: chatId },
+      COMMANDS.map(([command, description]) => ({ command, description: description.slice(0, 256) }))
+    );
+  }
+}
+
 // src/index.ts
 var makeDb = (env) => new Db(env.SUPABASE_URL.replace(/\/+$/, ""), env.SUPABASE_SERVICE_ROLE_KEY);
 var isAdminChat = (env, chatId, chatType) => list(env.ADMIN_CHAT_IDS).includes(chatId) && chatType === "private";
@@ -1798,7 +2111,7 @@ async function onTelegram(req, env) {
     const chatId2 = String(cb.message?.chat?.id ?? cb.from.id);
     const chatType = cb.message?.chat?.type;
     const m2 = String(cb.data).match(/^fb:(approve|reject):(\d+)$/);
-    if (!m2 || !isAdminChat(env, chatId2, chatType)) {
+    if (!m2 || !isAdminChat(env, chatId2, chatType) || String(cb.from.id) !== chatId2) {
       await answerCallback(env, cb.id, "Not authorised.");
       return new Response("ok");
     }
@@ -1819,15 +2132,29 @@ ${reply}`
     return new Response("ok");
   }
   const msg = update.message;
-  if (!msg?.text || !msg.chat) return new Response("ok");
+  if (!msg?.chat) return new Response("ok");
   const chatId = String(msg.chat.id);
+  if (msg.chat.type !== "private" || String(msg.from?.id) !== chatId || msg.from?.is_bot) return new Response("ok");
   if (!isAdminChat(env, chatId, msg.chat.type)) {
-    await send(env, chatId, `Not authorised.
-Your chat id is <code>${esc(chatId)}</code>.
-Put it in ADMIN_CHAT_IDS to use this bot.`);
+    const channel = await getChannel(db);
+    await send(
+      env,
+      chatId,
+      "\u{1F4E3} <b>AnixTV Updates</b>\nFollow our channel for release posters, upcoming titles and site updates.",
+      channel?.joinUrl ? { inline_keyboard: [[{ text: "\u{1F4E3} Join AnixTV Updates", url: channel.joinUrl }]] } : void 0
+    );
     return new Response("ok");
   }
-  const m = msg.text.match(/^\/([a-zA-Z_]+)(?:@\w+)?\s*([\s\S]*)$/);
+  if (msg.forward_origin || msg.forward_from_chat || msg.forward_date) {
+    try {
+      const result = await handleChannelForward(env, db, msg);
+      if (result) await send(env, chatId, result);
+    } catch (error) {
+      await send(env, chatId, `\u26A0\uFE0F Channel setup: ${esc(error.message)}`);
+    }
+    return new Response("ok");
+  }
+  const m = String(msg.text ?? "").match(/^\/([a-zA-Z_]+)(?:@\w+)?\s*([\s\S]*)$/);
   if (!m) {
     return new Response("ok");
   }
@@ -1921,10 +2248,8 @@ async function onSetup(req, url, env) {
     secret_token: env.TELEGRAM_WEBHOOK_SECRET,
     allowed_updates: ["message", "callback_query"]
   });
-  const cmds = await tg(env, "setMyCommands", {
-    commands: COMMANDS.map(([command, description]) => ({ command, description: description.slice(0, 120) }))
-  });
-  return Response.json({ webhook: hook, commands: cmds, note: "If both say ok:true you are done. Now message your bot on Telegram." });
+  await configureCommandMenus(env);
+  return Response.json({ webhook: hook, commands: { ok: true }, note: "Public and private admin menus are configured." });
 }
 var index_default = {
   async fetch(req, env) {
@@ -1953,21 +2278,33 @@ var index_default = {
       }
     };
     if (event.cron === "0 */6 * * *") {
-      ctx.waitUntil(guard("releases", () => runReleases(env, db, true)));
+      ctx.waitUntil(guard("releases", async () => {
+        await runReleases(env, db, true);
+        await drainChannelOutbox(env, db);
+      }));
     } else if (event.cron === "15 4 * * *") {
       ctx.waitUntil(Promise.all([
         guard("digest", async () => {
           if (digestEnabled(env)) await notifyAdmins(env, await runDigest(env, db));
         }),
         guard("cleanup", () => runCleanup(db)),
-        guard("scheduled", () => runDueScheduled(env, db))
+        guard("scheduled", () => runDueScheduled(env, db)),
+        guard("channel-daily", async () => {
+          await channelDailyStatus(env, db);
+          await runChannelFeed(env, db);
+          await drainChannelOutbox(env, db);
+        })
       ]));
     } else {
       ctx.waitUntil(Promise.all([
         guard("health", () => runHealth(env, db, true)),
         guard("comments", () => runComments(env, db)),
         guard("feedback", () => runFeedback(env, db)),
-        guard("scheduled", () => runDueScheduled(env, db))
+        guard("scheduled", () => runDueScheduled(env, db)),
+        guard("channel", async () => {
+          await runChannelFeed(env, db);
+          await drainChannelOutbox(env, db);
+        })
       ]));
     }
   }

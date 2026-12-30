@@ -69,3 +69,34 @@ Added on the VM to keep Supabase as the primary profile media store while provid
 - The legacy VM updater applies `/root/cineverse-bot-poster-alerts.patch` after
   its existing VM patch. That deployment patch contains the source/test changes
   from the poster-alert commit, so the next upstream rebuild retains them.
+
+## Broadcast channel
+
+- The existing bot remains an owner-only command/admin tool. The public follows
+  a separate Telegram **channel** and reacts to posts. There are no public
+  subscriptions or shared group-chat commands.
+- Forward one post from the channel to the bot's private chat (or send
+  `/connectchannel @channel` for a public channel) to connect it. An owner's
+  first forward connects directly; `/connectchannel` is only needed to switch
+  channels. Setup checks both the owner's channel administrator role and the
+  bot's `can_post_messages` permission before saving the destination.
+  `CHANNEL_JOIN_URL` optionally sets the invite link used in public join replies.
+- After this one-time connection, posting is fully automatic: members only
+  open the channel and react; no commands or manual submission are needed.
+- `/channel` shows the destination; `/disconnectchannel` stops queued and new
+  channel delivery. Configuration and delivery IDs live in private `bot_state`.
+- New release cards, published `update`/`announcement` rows, website down/up
+  notices and the daily 04:15 UTC sampled website-uptime summary can be posted.
+  User/profile notifications, moderation, audit information, infrastructure
+  errors and GitHub/deploy details continue to use admin-only delivery.
+- Connecting sets a notification cursor at the latest existing row: historical
+  site messages are not replayed. A persisted, deduplicated outbox retains
+  message IDs and retries pending posts every five minutes, paced per channel.
+- Command menus are scoped: ordinary users see only `/start` and `/help`, while
+  configured owners retain all admin commands. Runtime authorization also checks
+  the real sender and private chat. Forwarded text is never executed as a command.
+- Channel reactions and discussion settings are managed in Telegram itself.
+  Bot API history deletion restrictions still apply; old private chats are not
+  copied into a new channel.
+- The legacy updater applies `/root/cineverse-bot-channel.patch` after the VM
+  and poster-alert patches. No SQL migration is required.

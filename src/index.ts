@@ -3,12 +3,14 @@ import { list, missingRequired } from './env.ts';
 import { timingSafeEqual } from './util.ts';
 import { Db } from './supabase.ts';
 import { send, sendPhotoOrText, tg, notifyAdmins, esc, editMessage, answerCallback } from './telegram.ts';
-import { COMMANDS, handleCommand, replyText } from './commands.ts';
+import { handleCommand, replyText } from './commands.ts';
 import { runHealth } from './jobs/health.ts';
 import { runReleases } from './jobs/releases.ts';
 import { runComments } from './jobs/comments.ts';
 import { runFeedback } from './jobs/feedback.ts';
 import { runDigest, runCleanup, runDueScheduled, digestEnabled } from './jobs/digest.ts';
+import { channelDailyStatus, drainChannelOutbox, getChannel, handleChannelForward, runChannelFeed } from './channel.ts';
+import { configureCommandMenus } from './botMenus.ts';
 
 const makeDb = (env: Env) => new Db(env.SUPABASE_URL.replace(/\/+$/, ''), env.SUPABASE_SERVICE_ROLE_KEY);
 
@@ -36,7 +38,7 @@ async function onTelegram(req: Request, env: Env): Promise<Response> {
     const chatId = String(cb.message?.chat?.id ?? cb.from.id);
     const chatType = cb.message?.chat?.type;
     const m = String(cb.data).match(/^fb:(approve|reject):(\d+)$/);
-    if (!m || !isAdminChat(env, chatId, chatType)) {
+    if (!m || !isAdminChat(env, chatId, chatType) || String(cb.from.id) !== chatId) {
       await answerCallback(env, cb.id, 'Not authorised.');
       return new Response('ok');
     }
@@ -51,16 +53,28 @@ async function onTelegram(req: Request, env: Env): Promise<Response> {
   }
 
   const msg = update.message;
-  if (!msg?.text || !msg.chat) return new Response('ok');
+  if (!msg?.chat) return new Response('ok');
 
   const chatId = String(msg.chat.id);
+  if (msg.chat.type !== 'private' || String(msg.from?.id) !== chatId || msg.from?.is_bot) return new Response('ok');
   if (!isAdminChat(env, chatId, msg.chat.type)) {
-    // Lets you find your own chat id the first time you message the bot.
-    await send(env, chatId, `Not authorised.\nYour chat id is <code>${esc(chatId)}</code>.\nPut it in ADMIN_CHAT_IDS to use this bot.`);
+    const channel = await getChannel(db);
+    await send(env, chatId, '📣 <b>AnixTV Updates</b>\nFollow our channel for release posters, upcoming titles and site updates.',
+      channel?.joinUrl ? { inline_keyboard: [[{ text: '📣 Join AnixTV Updates', url: channel.joinUrl }]] } : undefined);
     return new Response('ok');
   }
 
-  const m = msg.text.match(/^\/([a-zA-Z_]+)(?:@\w+)?\s*([\s\S]*)$/);
+  // Forwarded posts are setup input, never commands to execute.
+  if (msg.forward_origin || msg.forward_from_chat || msg.forward_date) {
+    try {
+      const result = await handleChannelForward(env, db, msg);
+      if (result) await send(env, chatId, result);
+    } catch (error) {
+      await send(env, chatId, `⚠️ Channel setup: ${esc((error as Error).message)}`);
+    }
+    return new Response('ok');
+  }
+  const m = String(msg.text ?? '').match(/^\/([a-zA-Z_]+)(?:@\w+)?\s*([\s\S]*)$/);
   if (!m) {
     return new Response('ok');
   }
@@ -151,10 +165,8 @@ async function onSetup(req: Request, url: URL, env: Env): Promise<Response> {
     secret_token: env.TELEGRAM_WEBHOOK_SECRET,
     allowed_updates: ['message', 'callback_query'],
   });
-  const cmds = await tg(env, 'setMyCommands', {
-    commands: COMMANDS.map(([command, description]) => ({ command, description: description.slice(0, 120) })),
-  });
-  return Response.json({ webhook: hook, commands: cmds, note: 'If both say ok:true you are done. Now message your bot on Telegram.' });
+  await configureCommandMenus(env);
+  return Response.json({ webhook: hook, commands: { ok: true }, note: 'Public and private admin menus are configured.' });
 }
 
 export default {
@@ -184,13 +196,21 @@ export default {
       }
     };
     if (event.cron === '0 */6 * * *') {
-      ctx.waitUntil(guard('releases', () => runReleases(env, db, true)));
+      ctx.waitUntil(guard('releases', async () => {
+        await runReleases(env, db, true);
+        await drainChannelOutbox(env, db);
+      }));
     } else if (event.cron === '15 4 * * *') {
       // v2 daily: digest + housekeeping + anything scheduled
       ctx.waitUntil(Promise.all([
         guard('digest', async () => { if (digestEnabled(env)) await notifyAdmins(env, await runDigest(env, db)); }),
         guard('cleanup', () => runCleanup(db)),
         guard('scheduled', () => runDueScheduled(env, db)),
+        guard('channel-daily', async () => {
+          await channelDailyStatus(env, db);
+          await runChannelFeed(env, db);
+          await drainChannelOutbox(env, db);
+        }),
       ]));
     } else {
       // */5: health + moderation + feedback + due scheduled announcements
@@ -199,6 +219,10 @@ export default {
         guard('comments', () => runComments(env, db)),
         guard('feedback', () => runFeedback(env, db)),
         guard('scheduled', () => runDueScheduled(env, db)),
+        guard('channel', async () => {
+          await runChannelFeed(env, db);
+          await drainChannelOutbox(env, db);
+        }),
       ]));
     }
   },

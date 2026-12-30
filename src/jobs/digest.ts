@@ -63,6 +63,8 @@ export async function runCleanup(db: Db): Promise<string> {
     `key=like.${encodeURIComponent('ai_rate:*')}&updated_at=lt.${sinceIso(7 * DAY)}`);
   await step('stale chat fallbacks', 'bot_state',
     `key=like.${encodeURIComponent('chat:*')}&updated_at=lt.${sinceIso(30 * DAY)}`);
+  await step('old channel delivery records', 'bot_state',
+    `key=like.${encodeURIComponent('channel_out:*')}&updated_at=lt.${sinceIso(14 * DAY)}`);
   return parts.length ? `🧹 Cleaned up — ${parts.join(', ')}.` : '🧹 Nothing to clean up.';
 }
 
