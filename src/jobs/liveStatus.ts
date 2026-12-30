@@ -1,3 +1,4 @@
+import { bool, list } from '../env.ts';
 import type { Env } from '../env.ts';
 import { Db } from '../supabase.ts';
 import { tg } from '../telegram.ts';
@@ -10,11 +11,16 @@ export interface LiveStatusTarget {
   chatId: string;
   messageId: number;
   enabled: boolean;
+  /** True only when the owner explicitly stopped the panel with /live off. */
+  autoDisabled?: boolean;
   startedAt: string;
   peakDate: string;
   peak: number;
   updatedAt?: string;
 }
+
+const autoLiveEnabled = (env: Env) => bool(env.LIVE_STATUS_AUTO, false);
+const presenceReady = (env: Env) => Boolean(env.PRESENCE_STATS_URL && env.PRESENCE_STATS_SECRET);
 
 export interface PresenceSnapshot {
   live: number;
@@ -71,7 +77,16 @@ export async function runLiveStatus(
   db: Db,
 ): Promise<'updated' | 'skipped' | 'disabled' | 'failed'> {
   const target = await db.getState<LiveStatusTarget>(LIVE_TARGET_KEY);
-  if (!target?.enabled || !target.chatId || !target.messageId) return 'skipped';
+  if (!target?.enabled || !target.chatId || !target.messageId) {
+    // Auto mode: start the private panel if it was never created or was
+    // deleted from the chat. An explicit /live off stays off until /live.
+    if (!autoLiveEnabled(env) || !presenceReady(env)) return 'skipped';
+    if (target && !target.enabled && target.autoDisabled) return 'skipped';
+    const ownerChat = target?.chatId || list(env.ADMIN_CHAT_IDS)[0];
+    if (!ownerChat) return 'skipped';
+    const started = await startLiveStatus(env, db, ownerChat);
+    return started ? 'updated' : 'failed';
+  }
 
   const snapshot = await fetchPresenceSnapshot(env);
   const now = new Date();
@@ -95,7 +110,12 @@ export async function runLiveStatus(
     // The message is already up to date, so treat it as a successful refresh.
     if (!/message is not modified/i.test(description)) {
       if (/message to edit not found|message can't be edited|message_id_invalid/i.test(description)) {
-        await db.setState(LIVE_TARGET_KEY, { ...target, enabled: false, updatedAt: now.toISOString() });
+        await db.setState(LIVE_TARGET_KEY, {
+          ...target,
+          enabled: false,
+          autoDisabled: false,
+          updatedAt: now.toISOString(),
+        });
         return 'disabled';
       }
       return 'failed';
@@ -159,7 +179,12 @@ export async function startLiveStatus(
 export async function stopLiveStatus(env: Env, db: Db): Promise<'stopped' | 'inactive'> {
   const target = await db.getState<LiveStatusTarget>(LIVE_TARGET_KEY);
   if (!target?.enabled) return 'inactive';
-  await db.setState(LIVE_TARGET_KEY, { ...target, enabled: false, updatedAt: new Date().toISOString() });
+  await db.setState(LIVE_TARGET_KEY, {
+    ...target,
+    enabled: false,
+    autoDisabled: true,
+    updatedAt: new Date().toISOString(),
+  });
   await tg(env, 'editMessageText', {
     chat_id: target.chatId,
     message_id: target.messageId,

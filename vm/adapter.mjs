@@ -366,7 +366,8 @@ function startSchedules() {
     setTimeout(() => runCron('*/5 * * * *'), 60_000),
     setInterval(() => runCron('*/5 * * * *'), 5 * 60_000),
     setInterval(() => runCron('0 */6 * * *'), 6 * 60 * 60_000),
-    // Private owner /live panel: refresh the edited Telegram message every 5 seconds.
+    // Private owner /live panel: ensure it exists shortly after boot, then refresh every 5 seconds.
+    setTimeout(() => runCron('live-status', { quiet: true }), 1_500),
     setInterval(() => runCron('live-status', { quiet: true }), 5_000),
   ];
   // Daily digest + cleanup at 04:15 UTC (matches wrangler.toml crons).

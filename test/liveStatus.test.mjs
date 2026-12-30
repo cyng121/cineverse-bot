@@ -168,6 +168,59 @@ test('an unchanged Telegram edit counts as a successful refresh, not a duplicate
   assert.equal(await runLiveStatus(env, db), 'updated');
 });
 
+test('auto mode starts the panel on its own, recreates deleted messages, and respects /live off', async (t) => {
+  const { calls, state } = mockNetwork(t, { live: 3 });
+  const db = new FakeDb();
+  const env = makeEnv({ LIVE_STATUS_AUTO: 'true' });
+
+  assert.equal(await runLiveStatus(env, db), 'updated');
+  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 1);
+  let target = await db.getState(LIVE_TARGET_KEY);
+  assert.equal(target.enabled, true);
+  assert.equal(target.chatId, '1001');
+  assert.equal(target.messageId, 501);
+
+  // Message deleted in Telegram: next tick recreates a fresh panel.
+  state.editReply = { ok: false, error_code: 400, description: 'Bad Request: message to edit not found' };
+  assert.equal(await runLiveStatus(env, db), 'disabled');
+  target = await db.getState(LIVE_TARGET_KEY);
+  assert.equal(target.enabled, false);
+  assert.equal(target.autoDisabled, false);
+
+  state.editReply = undefined;
+  assert.equal(await runLiveStatus(env, db), 'updated');
+  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 2);
+  target = await db.getState(LIVE_TARGET_KEY);
+  assert.equal(target.enabled, true);
+  assert.equal(target.messageId, 502);
+
+  // /live off is explicit: auto mode must not restart it by itself.
+  assert.equal(await stopLiveStatus(env, db), 'stopped');
+  assert.equal((await db.getState(LIVE_TARGET_KEY)).autoDisabled, true);
+  assert.equal(await runLiveStatus(env, db), 'skipped');
+  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 2);
+
+  // /live turns auto mode back on with a fresh panel.
+  const started = await startLiveStatus(env, db, '1001');
+  assert.equal(started.reused, false);
+  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 3);
+  assert.equal((await db.getState(LIVE_TARGET_KEY)).enabled, true);
+  assert.equal((await db.getState(LIVE_TARGET_KEY)).autoDisabled, undefined);
+});
+
+test('auto mode stays idle when presence tracking is not configured', async (t) => {
+  const { calls } = mockNetwork(t, { live: 2 });
+  const db = new FakeDb();
+  const env = makeEnv({
+    LIVE_STATUS_AUTO: 'true',
+    PRESENCE_STATS_URL: undefined,
+    PRESENCE_STATS_SECRET: undefined,
+  });
+  assert.equal(await runLiveStatus(env, db), 'skipped');
+  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 0);
+  assert.equal(await db.getState(LIVE_TARGET_KEY), null);
+});
+
 test('temporary gateway outage keeps editing with a waiting state instead of crashing', async (t) => {
   const { calls, state } = mockNetwork(t, { live: 5 });
   const db = new FakeDb();
