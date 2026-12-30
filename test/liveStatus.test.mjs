@@ -149,6 +149,25 @@ test('deleted live status message disables the panel instead of spamming Telegra
   assert.equal(await runLiveStatus(env, db), 'skipped');
 });
 
+test('an unchanged Telegram edit counts as a successful refresh, not a duplicate panel', async (t) => {
+  const { calls } = mockNetwork(t, {
+    live: 6,
+    editReply: { ok: false, error_code: 400, description: 'Bad Request: message is not modified' },
+  });
+  const db = new FakeDb();
+  const env = makeEnv();
+  const first = await startLiveStatus(env, db, '1001');
+  assert.equal(first.reused, false);
+  assert.equal(first.target.messageId, 501);
+
+  const again = await startLiveStatus(env, db, '1001');
+  assert.equal(again.reused, true);
+  assert.equal(again.target.messageId, 501);
+  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 1);
+  assert.equal((await db.getState(LIVE_TARGET_KEY)).enabled, true);
+  assert.equal(await runLiveStatus(env, db), 'updated');
+});
+
 test('temporary gateway outage keeps editing with a waiting state instead of crashing', async (t) => {
   const { calls, state } = mockNetwork(t, { live: 5 });
   const db = new FakeDb();

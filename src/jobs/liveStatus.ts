@@ -89,11 +89,17 @@ export async function runLiveStatus(
     disable_web_page_preview: true,
   });
   if (!edited?.ok) {
-    if (/message to edit not found|message can't be edited|message_id_invalid/i.test(String(edited?.description ?? ''))) {
-      await db.setState(LIVE_TARGET_KEY, { ...target, enabled: false, updatedAt: now.toISOString() });
-      return 'disabled';
+    const description = String(edited?.description ?? '');
+    // Telegram returns this when two edits produce identical text (for example
+    // a manual /live refresh within the same second as the background loop).
+    // The message is already up to date, so treat it as a successful refresh.
+    if (!/message is not modified/i.test(description)) {
+      if (/message to edit not found|message can't be edited|message_id_invalid/i.test(description)) {
+        await db.setState(LIVE_TARGET_KEY, { ...target, enabled: false, updatedAt: now.toISOString() });
+        return 'disabled';
+      }
+      return 'failed';
     }
-    return 'failed';
   }
 
   // Avoid writing on every 5-second tick: persist peak changes immediately,
